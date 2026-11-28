@@ -1633,23 +1633,14 @@ void on_chess_players(int c, const char *body){
     free(page_fide); reader_free(rd); lp_vec_free(&shown); lp_vec_free(&roster);
 }
 
-typedef struct { long games, wins, draws, losses, unscored; } Record;
-typedef struct { lp_id name; Record r; } Rival;
-typedef struct { int rating; long games; } Elo;
-static int elo_cmp(const void *a, const void *b){
-    const Elo *x = (const Elo *)a, *y = (const Elo *)b;
-    return (y->rating > x->rating) - (y->rating < x->rating);
-}
-static int rival_cmp(const void *a, const void *b){
-    const Rival *x = (const Rival *)a, *y = (const Rival *)b;
-    if (x->r.games != y->r.games) return x->r.games > y->r.games ? -1 : 1;
-    return memcmp(&x->name, &y->name, 16);
-}
-static void emit_record(lp_buf *o, const char *key, const Record *r){
-    long scored = r->wins + r->draws + r->losses;
-    lp_buf_fmt(o, ",\"%s\":{\"games\":%ld,\"wins\":%ld,\"draws\":%ld,\"losses\":%ld,\"unscored\":%ld,\"score\":",
-               key, r->games, r->wins, r->draws, r->losses, r->unscored);
-    if (scored) lp_buf_fmt(o, "%.6g}", ((double)r->wins + r->draws / 2.0) / (double)scored); else lp_buf_cstr(o, "null}");
+static void append_json_field(lp_buf *o, const lp_json *j, uint32_t obj, const char *key){
+    uint32_t v = lp_json_get(j, obj, key);
+    if (v == LP_JSON_NONE) return;
+    size_t n = 0;
+    const char *raw = lp_json_text(j, v, &n);
+    if (!raw) return;
+    lp_buf_fmt(o, ",\"%s\":", key);
+    lp_buf_put(o, raw, n);
 }
 
 /* POST /v1/chess_player {name, limit, offset, opponents} */
@@ -1690,71 +1681,76 @@ void on_chess_player(int c, const char *body){
         if (link.has_fide) load_fide_profile(pg, L.rd, &link.fnode, link.digits, &fide);
     }
 
-    lp_vec(lp_id) keys = { 0 };
-    lp_idmap *key_set = lp_idmap_new();
-    lp_idmap *name_key_set = lp_idmap_new();
-    lp_idmap_put(key_set, &value, NULL);
-    lp_idmap_put(name_key_set, &value, NULL);
-    lp_push(&keys, value);
+    /* Deduplicate all player name IDs (queried name + attested FIDE/online aliases) into one bytea[] literal. */
+    lp_idmap *name_seen = lp_idmap_new();
+    lp_buf arr = { 0 };
+    lp_buf_byte(&arr, '{');
+    char hex[33];
+    {
+        lp_idmap_put(name_seen, &value, NULL);
+        api_hex_id(&value, hex);
+        lp_buf_fmt(&arr, "\"\\\\x%s\"", hex);
+        if (fide.valid) {
+            for (size_t i = 0; i < fide.aliases.n; i++) {
+                bool fr; lp_idmap_put(name_seen, &fide.aliases.v[i].name_id, &fr);
+                if (fr) {
+                    api_hex_id(&fide.aliases.v[i].name_id, hex);
+                    lp_buf_fmt(&arr, ",\"\\\\x%s\"", hex);
+                }
+            }
+        }
+    }
+    lp_buf_byte(&arr, '}');
+    lp_buf_byte(&arr, 0);
+    lp_idmap_free(name_seen);
+
+    char fide_param[40] = { 0 };
+    const char *fide_val = NULL;
     if (fide.valid) {
-        bool fr; lp_idmap_put(key_set, &fide.fnode, &fr);
-        if (fr) lp_push(&keys, fide.fnode);
-        for (size_t i = 0; i < fide.aliases.n; i++) {
-            lp_idmap_put(name_key_set, &fide.aliases.v[i].name_id, NULL);
-            lp_idmap_put(key_set, &fide.aliases.v[i].name_id, &fr);
-            if (fr) lp_push(&keys, fide.aliases.v[i].name_id);
-        }
+        api_hex_id(&fide.fnode, hex);
+        snprintf(fide_param, sizeof fide_param, "\\x%s", hex);
+        fide_val = fide_param;
     } else if (is_digits) {
-        bool fr; lp_idmap_put(key_set, &cand_fnode, &fr);
-        if (fr) lp_push(&keys, cand_fnode);
+        api_hex_id(&cand_fnode, hex);
+        snprintf(fide_param, sizeof fide_param, "\\x%s", hex);
+        fide_val = fide_param;
     }
-    lp_idmap_free(key_set);
 
-    uint8_t capped = 0;
-    lp_vec(lp_id) seat_ids = { 0 }; lp_vec(int) seat_owner = { 0 };
-    { int nh = 0, *hub = calloc(keys.n * 2, sizeof(int));
-      Hold *h = holds_obs(pg, keys.v, (int)keys.n, -1, (int16_t)LP_KIND_TUPLE, 0, hub, &nh);
-      for (size_t i = 0; i < keys.n; i++) if (hub[2 * i + 1]) capped = 1;
-      lp_idmap *once = lp_idmap_new();
-      for (int k = 0; k < nh; k++) {
-          if (h[k].src < 0 || (size_t)h[k].src >= keys.n || h[k].claim) continue;
-          Verts sv = verts_of(h[k].path, (size_t)h[k].path_len);
-          int match = 0;
-          if (sv.n == 2 && sv.said[0] == 0 && sv.said[1] == 0) {
-              match = lp_idmap_find(name_key_set, &sv.id[0]) >= 0;
-          } else if (sv.n == 3 && (sv.said[0] == 0 || sv.said[0] == LP_SAID_TUPLE) && sv.said[1] == 0 && sv.said[2] == 0) {
-              if (fide.valid) match = lp_id_eq(&sv.id[0], &fide.fnode);
-              else match = lp_id_eq(&sv.id[1], &value) || (is_digits && lp_id_eq(&sv.id[0], &cand_fnode));
-          }
-          verts_free(&sv);
-          if (!match) continue;
-          bool fr; lp_idmap_put(once, &h[k].entity, &fr);
-          if (fr) { lp_push(&seat_ids, h[k].entity); lp_push(&seat_owner, 0); }
-      }
-      lp_idmap_free(once); holds_free(h, nh); free(hub); }
-    lp_idmap_free(name_key_set);
-    lp_vec_free(&keys);
+    char lim_s[16], off_s[16], opp_s[16];
+    snprintf(lim_s, sizeof lim_s, "%d", limit);
+    snprintf(off_s, sizeof off_s, "%d", offset);
+    snprintf(opp_s, sizeof opp_s, "%d", opponents);
+    const char *params[5] = { (const char *)arr.b, fide_val, lim_s, off_s, opp_s };
 
-    if (seat_ids.n) {
-        SeatGameHits hits = { 0 };
-        games_from_seats(pg, seat_ids.v, seat_owner.v, seat_ids.n, &hits, &capped);
-        lp_strmap *seen_gs = lp_strmap_sized(1);
-        for (size_t i = 0; i < hits.n; i++) {
-            uint8_t key[17];
-            memcpy(key, hits.v[i].rec.b, 16);
-            key[16] = (uint8_t)(hits.v[i].side & 1);
-            bool fr; lp_strmap_put(seen_gs, key, sizeof key, &fr);
-            if (fr) game_add(&L, &hits.v[i].rec)->side = hits.v[i].side;
-        }
-        lp_strmap_free(seen_gs); lp_vec_free(&hits);
+    PGresult *res = PQexecParams(pg,
+        "SELECT public.laplace_chess_player($1::bytea[], $2::bytea, $3::int4, $4::int4, $5::int4)",
+        5, NULL, params, NULL, NULL, 0);
+    lp_buf_free(&arr);
+
+    if (!res || PQresultStatus(res) != PGRES_TUPLES_OK || PQntuples(res) != 1 || PQgetisnull(res, 0, 0)) {
+        if (res) PQclear(res);
+        fide_profile_free(&fide);
+        load_free(&L);
+        unavailable(c);
+        return;
     }
-    lp_vec_free(&seat_ids); lp_vec_free(&seat_owner);
-    games_load(pg, &L);
 
-    /* Index aliases by name_id for O(1) deduplicated per-alias game tallying. */
-    lp_idmap *alias_by_id = fide.valid && fide.aliases.n ? lp_idmap_sized(sizeof(int)) : NULL;
-    int *alias_next = alias_by_id ? malloc(sizeof(int) * fide.aliases.n) : NULL;
-    if (alias_by_id) {
+    const char *pg_json = PQgetvalue(res, 0, 0);
+    size_t pg_len = (size_t)PQgetlength(res, 0, 0);
+    lp_json *j = lp_json_parse(pg_json, pg_len);
+    if (!j || lp_json_kind(j, LP_JSON_ROOT) != LP_JSON_OBJECT) {
+        if (j) lp_json_free(j);
+        PQclear(res);
+        fide_profile_free(&fide);
+        load_free(&L);
+        unavailable(c);
+        return;
+    }
+
+    /* Hydrate per-alias game counts from PostgreSQL's alias_counts array. */
+    if (fide.valid && fide.aliases.n) {
+        lp_idmap *alias_by_id = lp_idmap_sized(sizeof(int));
+        int *alias_next = malloc(sizeof(int) * fide.aliases.n);
         for (size_t i = 0; i < fide.aliases.n; i++) {
             bool fr; size_t at = lp_idmap_put(alias_by_id, &fide.aliases.v[i].name_id, &fr);
             int *head = (int *)lp_idmap_at(alias_by_id, at);
@@ -1762,84 +1758,106 @@ void on_chess_player(int c, const char *body){
             alias_next[i] = *head;
             *head = (int)i;
         }
-    }
-
-    Record all = { 0 }, by[2] = { { 0 } };
-    lp_vec(Rival) rivals = { 0 }; lp_vec(Elo) elos = { 0 };
-    lp_idmap *rival_at = lp_idmap_sized(sizeof(int));
-
-    for (size_t i = 0; i < L.n; i++) {
-        Game *g = &L.g[i]; int s = g->side; if (s < 0) continue;
-        if (alias_by_id && g->seat[s].has_name) {
-            int64_t at = lp_idmap_find(alias_by_id, &g->seat[s].name);
+        uint32_t ac_arr = lp_json_get(j, LP_JSON_ROOT, "alias_counts");
+        uint32_t ac_n = lp_json_count(j, ac_arr);
+        for (uint32_t i = 0; i < ac_n; i++) {
+            uint32_t item = lp_json_item(j, ac_arr, i);
+            const char *id_s = lp_json_get_str(j, item, "id", NULL);
+            int64_t gcount = 0;
+            if (!id_s || !api_valid_id(id_s) || !lp_json_get_i64(j, item, "games", &gcount)) continue;
+            lp_id aid; lp_id_unhex(id_s, &aid);
+            int64_t at = lp_idmap_find(alias_by_id, &aid);
             if (at >= 0) {
                 for (int ai = *(const int *)lp_idmap_at(alias_by_id, (size_t)at); ai >= 0; ai = alias_next[ai])
-                    fide.aliases.v[ai].games++;
+                    fide.aliases.v[ai].games += (long)gcount;
             }
         }
-        Record *x[3] = { &all, &by[s], NULL };
-        const SeatInfo *opp = &g->seat[s ? 0 : 1];
-        if (opp->has_name && !cp_is(&opp->name, '?')) {
-            bool fresh; size_t at = lp_idmap_put(rival_at, &opp->name, &fresh);
-            if (fresh) {
-                *(int *)lp_idmap_at(rival_at, at) = (int)rivals.n;
-                Rival *v = lp_vec_add(&rivals); memset(v, 0, sizeof *v); v->name = opp->name;
-            }
-            x[2] = &rivals.v[*(int *)lp_idmap_at(rival_at, at)].r;
-        }
-        if (g->seat[s].has_elo) {
-            unsigned ev = 0;
-            if (uint_from_reader(L.rd, &g->seat[s].elo, &ev) && ev > 0) {
-                int v = (int)ev; size_t k = 0;
-                while (k < elos.n && elos.v[k].rating != v) k++;
-                if (k == elos.n) { Elo *n = lp_vec_add(&elos); n->rating = v; n->games = 0; }
-                elos.v[k].games++;
-            }
-        }
-        for (int j = 0; j < 3; j++) {
-            if (!x[j]) continue;
-            x[j]->games++;
-            if (g->res_cp == '=') x[j]->draws++;
-            else if (g->res_cp == '1' || g->res_cp == '0') {
-                if ((g->res_cp == '1') == (s == 0)) x[j]->wins++; else x[j]->losses++;
-            } else x[j]->unscored++;
-        }
+        lp_idmap_free(alias_by_id);
+        free(alias_next);
+        if (fide.aliases.n > 1) qsort(fide.aliases.v, fide.aliases.n, sizeof(FideAlias), alias_cmp);
     }
-    if (alias_by_id) { lp_idmap_free(alias_by_id); free(alias_next); }
-    if (fide.valid && fide.aliases.n > 1) qsort(fide.aliases.v, fide.aliases.n, sizeof(FideAlias), alias_cmp);
 
-    size_t *idx = ordered(&L); lp_buf o = { 0 };
+    /* Load & replay ONLY the current page's replayable games (<= limit) for movetext synthesis. */
+    uint32_t games_arr = lp_json_get(j, LP_JSON_ROOT, "games");
+    uint32_t ng = lp_json_count(j, games_arr);
+    int *page_slot = ng ? malloc(sizeof(int) * ng) : NULL;
+    for (uint32_t i = 0; i < ng; i++) {
+        page_slot[i] = -1;
+        uint32_t gi = lp_json_item(j, games_arr, i);
+        bool replays = false;
+        const char *id_s = lp_json_get_str(j, gi, "id", NULL);
+        if (id_s && api_valid_id(id_s) && lp_json_get_bool(j, gi, "replays", &replays) && replays) {
+            lp_id rec; lp_id_unhex(id_s, &rec);
+            page_slot[i] = (int)L.n;
+            game_add(&L, &rec);
+        }
+    }
+    Paths lines = { 0 };
+    if (L.n > 0) {
+        games_load_mode(pg, &L, 1);
+        size_t *pidx = malloc(sizeof(size_t) * L.n);
+        for (size_t i = 0; i < L.n; i++) pidx[i] = i;
+        lines_read(pg, &L, pidx, L.n, &lines);
+        free(pidx);
+    }
+
+    lp_buf o = { 0 };
     lp_buf_cstr(&o, "{\"name\":"); emit_str(&o, name);
-    lp_buf_fmt(&o, ",\"games_complete\":%s", capped ? "false" : "true");
+    append_json_field(&o, j, LP_JSON_ROOT, "games_complete");
     emit_fide_profile_json(&o, &fide);
-    emit_record(&o, "overall", &all); emit_record(&o, "as_white", &by[0]); emit_record(&o, "as_black", &by[1]);
-    if (elos.n > 1) qsort(elos.v, elos.n, sizeof(Elo), elo_cmp);
-    if (rivals.n > 1) qsort(rivals.v, rivals.n, sizeof(Rival), rival_cmp);
-    size_t n_opp = rivals.n < (size_t)opponents ? rivals.n : (size_t)opponents;
-    if (n_opp) {
-        lp_vec(lp_id) rn = { 0 };
-        for (size_t i = 0; i < n_opp; i++) lp_push(&rn, rivals.v[i].name);
-        reader_prefetch(L.rd, rn.v, rn.n, 512);
-        lp_vec_free(&rn);
+    append_json_field(&o, j, LP_JSON_ROOT, "overall");
+    append_json_field(&o, j, LP_JSON_ROOT, "as_white");
+    append_json_field(&o, j, LP_JSON_ROOT, "as_black");
+    append_json_field(&o, j, LP_JSON_ROOT, "peak_rating");
+    append_json_field(&o, j, LP_JSON_ROOT, "ratings");
+    append_json_field(&o, j, LP_JSON_ROOT, "opponents_total");
+    append_json_field(&o, j, LP_JSON_ROOT, "opponents");
+    append_json_field(&o, j, LP_JSON_ROOT, "total");
+    append_json_field(&o, j, LP_JSON_ROOT, "offset");
+    lp_buf_cstr(&o, ",\"games\":[");
+    static const char *const GAME_FIELDS[] = {
+        "id", "line", "white", "black", "result", "date", "event", "eco", "as_white", "opponent", "outcome"
+    };
+    for (uint32_t i = 0; i < ng; i++) {
+        uint32_t gi = lp_json_item(j, games_arr, i);
+        if (i > 0) lp_buf_byte(&o, ',');
+        lp_buf_byte(&o, '{');
+        int first_f = 1;
+        for (size_t fi = 0; fi < sizeof(GAME_FIELDS) / sizeof(GAME_FIELDS[0]); fi++) {
+            uint32_t fv = lp_json_get(j, gi, GAME_FIELDS[fi]);
+            if (fv == LP_JSON_NONE) continue;
+            size_t fn = 0;
+            const char *raw = lp_json_text(j, fv, &fn);
+            if (!raw) continue;
+            lp_buf_fmt(&o, "%s\"%s\":", first_f ? "" : ",", GAME_FIELDS[fi]);
+            first_f = 0;
+            lp_buf_put(&o, raw, fn);
+        }
+        lp_buf_cstr(&o, ",\"movetext\":");
+        if (page_slot[i] >= 0) {
+            const Game *g = &L.g[page_slot[i]];
+            const char *res_str = lp_json_get_str(j, gi, "result", NULL);
+            if (g->replays) {
+                Replay r; game_replay(pg, &L, &lines, g, &r);
+                if (r.complete) emit_movetext(&o, &r, res_str); else lp_buf_cstr(&o, "null");
+                free(r.p);
+            } else {
+                lp_buf_cstr(&o, "null");
+            }
+        } else {
+            lp_buf_cstr(&o, "null");
+        }
+        lp_buf_byte(&o, '}');
     }
-    if (elos.n) lp_buf_fmt(&o, ",\"peak_rating\":%d", elos.v[0].rating); else lp_buf_cstr(&o, ",\"peak_rating\":null");
-    lp_buf_cstr(&o, ",\"ratings\":[");
-    for (size_t i = 0; i < elos.n; i++) lp_buf_fmt(&o, "%s{\"rating\":%d,\"games\":%ld}", i ? "," : "", elos.v[i].rating, elos.v[i].games);
-    lp_buf_fmt(&o, "],\"opponents_total\":%zu,\"opponents\":[", rivals.n);
-    for (size_t i = 0; i < n_opp; i++) {
-        char *t = reader_text(L.rd, &rivals.v[i].name, 512);
-        lp_buf_fmt(&o, "%s{\"name\":", i ? "," : ""); emit_str(&o, t ? t : ""); free(t);
-        const Record *rr = &rivals.v[i].r; long scored = rr->wins + rr->draws + rr->losses;
-        lp_buf_fmt(&o, ",\"games\":%ld,\"wins\":%ld,\"draws\":%ld,\"losses\":%ld,\"unscored\":%ld,\"score\":",
-                   rr->games, rr->wins, rr->draws, rr->losses, rr->unscored);
-        if (scored) lp_buf_fmt(&o, "%.6g}", ((double)rr->wins + rr->draws / 2.0) / (double)scored); else lp_buf_cstr(&o, "null}");
-    }
-    lp_buf_cstr(&o, "]");
-    lp_buf_fmt(&o, ",\"total\":%zu,\"offset\":%d,\"games\":", L.n, offset);
-    emit_page(&o, pg, &L, idx, offset, limit, 1);
-    lp_buf_byte(&o, '}');
+    lp_buf_cstr(&o, "]}");
     api_reply_buf(c, 200, &o);
-    fide_profile_free(&fide); free(idx); load_free(&L); lp_vec_free(&rivals); lp_vec_free(&elos); lp_idmap_free(rival_at);
+
+    free(page_slot);
+    if (L.n > 0) paths_free(&lines);
+    lp_json_free(j);
+    PQclear(res);
+    fide_profile_free(&fide);
+    load_free(&L);
 }
 
 /* POST /v1/chess_games {witness, limit, offset} */
