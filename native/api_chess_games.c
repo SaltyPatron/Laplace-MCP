@@ -11,10 +11,9 @@
 #include "api_internal.h"
 #include "chess_rules.h"
 
-#define CHESS_CAP 200000
-#define GAMES_MAX 50000
 #define SEARCH_CAP 20000
-#define NAME_CAP 8192
+#define RECORD_BATCH 16384
+#define WITNESS_SAMPLE 8
 #define PAGE_MAX 200
 #define PLIES_MAX 2048
 #define WALK_DEPTH 12
@@ -146,14 +145,14 @@ static void decode_seat_verts(const Verts *sv, SeatInfo *out){
 
 /* Batch-hydrate Game structs (G -> meta -> seats -> seat_0/seat_1 -> composite date/tc/counters/fide).
  * mode 0: seat IDs only (unfiltered roster); mode 1: date/elo/variant for sorting & summaries; mode 2: full single-game tags. */
-static void games_load_mode(PGconn *pg, Load *L, int mode){
-    if (!L->n) return;
+static void games_load_range(PGconn *pg, Load *L, size_t begin, size_t end, int mode){
+    if (begin >= end) return;
     Paths p; paths_init(&p);
     lp_vec(lp_id) q = { 0 };
-    for (size_t i = 0; i < L->n; i++) lp_push(&q, L->g[i].rec);
+    for (size_t i = begin; i < end; i++) lp_push(&q, L->g[i].rec);
     paths_add_ids(pg, q.v, q.n, &p); q.n = 0;
 
-    for (size_t i = 0; i < L->n; i++) {
+    for (size_t i = begin; i < end; i++) {
         const Verts *v = path_at(&p, &L->g[i].rec);
         if (!v) continue;
         if (v->n >= 2 && v->said[0] == LP_SAID_TUPLE) lp_push(&q, v->id[0]);
@@ -161,7 +160,7 @@ static void games_load_mode(PGconn *pg, Load *L, int mode){
     }
     paths_add_ids(pg, q.v, q.n, &p); q.n = 0;
 
-    for (size_t i = 0; i < L->n; i++) {
+    for (size_t i = begin; i < end; i++) {
         Game *g = &L->g[i];
         const Verts *v = path_at(&p, &g->rec);
         if (!v) { g->line = g->rec; g->has_line = 1; g->replays = 1; continue; }
@@ -186,7 +185,7 @@ static void games_load_mode(PGconn *pg, Load *L, int mode){
     }
     paths_add_ids(pg, q.v, q.n, &p); q.n = 0;
 
-    for (size_t i = 0; i < L->n; i++) {
+    for (size_t i = begin; i < end; i++) {
         Game *g = &L->g[i];
         if (!g->has_meta) continue;
         const Verts *mv = path_at(&p, &g->meta);
@@ -197,7 +196,7 @@ static void games_load_mode(PGconn *pg, Load *L, int mode){
     paths_add_ids(pg, q.v, q.n, &p); q.n = 0;
 
     if (mode >= 2) {
-        for (size_t i = 0; i < L->n; i++) {
+        for (size_t i = begin; i < end; i++) {
             Game *g = &L->g[i];
             if (!g->has_meta) continue;
             const Verts *mv = path_at(&p, &g->meta);
@@ -214,7 +213,7 @@ static void games_load_mode(PGconn *pg, Load *L, int mode){
     }
 
     lp_idmap *texts = mode >= 1 ? lp_idmap_new() : NULL;
-    for (size_t i = 0; i < L->n; i++) {
+    for (size_t i = begin; i < end; i++) {
         Game *g = &L->g[i];
         if (!g->has_meta) continue;
         const Verts *mv = path_at(&p, &g->meta);
@@ -267,6 +266,12 @@ static void games_load_mode(PGconn *pg, Load *L, int mode){
     }
     paths_free(&p);
     lp_vec_free(&q);
+}
+static void games_load_mode(PGconn *pg, Load *L, int mode){
+    for (size_t begin = 0; begin < L->n; begin += RECORD_BATCH) {
+        size_t end = begin + RECORD_BATCH < L->n ? begin + RECORD_BATCH : L->n;
+        games_load_range(pg, L, begin, end, mode);
+    }
 }
 static void games_load(PGconn *pg, Load *L){ games_load_mode(pg, L, 1); }
 
@@ -578,7 +583,9 @@ static int newest_first(const void *a, const void *b){
     int c = strcmp(dy, dx); if (c) return c;
     const Game *gx = &SORT_L->g[x], *gy = &SORT_L->g[y];
     if (gx->order != gy->order) return gx->order > gy->order ? -1 : 1;
-    return memcmp(&gx->rec, &gy->rec, 16);
+    int r = memcmp(&gx->rec, &gy->rec, 16);
+    if (r) return r;
+    return (gx->side > gy->side) - (gx->side < gy->side);
 }
 static size_t *ordered(const Load *L){
     size_t *idx = malloc(sizeof(size_t) * (L->n ? L->n : 1));
@@ -616,6 +623,53 @@ static void emit_page(lp_buf *o, PGconn *pg, const Load *L, const size_t *idx, i
     paths_free(&lines);
 }
 
+/* Per-part observation holders through laplace_holders: cap < 0 returns complete sets without hub eviction;
+ * mask_bit >= 0 filters to physicality rows carrying that mask bit (e.g., LP_KIND_TUPLE). */
+static Hold *holds_obs(PGconn *pg, const lp_id *keys, int nkeys, int64_t cap, int16_t mask_bit, int16_t endpoint, int *hub, int *nout){
+    *nout = 0;
+    if (hub && nkeys > 0) memset(hub, 0, sizeof(int) * 2 * (size_t)nkeys);
+    if (!nkeys) return NULL;
+    lp_vec(Hold) out = { 0 };
+    Args args = { 0 };
+    for (int off = 0; off < nkeys; off += (int)DB_ID_WINDOW) {
+        int chunk = nkeys - off;
+        if (chunk > (int)DB_ID_WINDOW) chunk = (int)DB_ID_WINDOW;
+        args_reset(&args);
+        arg_ids(&args, keys + off, (size_t)chunk);
+        arg_ids(&args, NULL, 0);
+        arg_bool(&args, true);
+        arg_i16(&args, (int16_t)-1);
+        arg_i64(&args, cap);
+        arg_i16(&args, (int16_t)2);
+        if (mask_bit >= 0) arg_i16_array(&args, &mask_bit, 1); else arg_null(&args);
+        arg_i16(&args, endpoint);
+        PGresult *rows = db_call(pg, LP_SQL_HOLDERS, &args);
+        for (int row = 0; row < PQntuples(rows); row++) {
+            int ordinal = (int)col_i64(rows, row, 0);
+            int claim = (int)col_i16(rows, row, 5);
+            if (col_bool(rows, row, 6)) {
+                if (hub && ordinal > 0 && ordinal <= chunk) hub[2 * (off + ordinal - 1) + (claim ? 0 : 1)] = 1;
+                continue;
+            }
+            Hold hold = {
+                .src = off + ordinal - 1,
+                .entity = *col_id(rows, row, 1),
+                .tier = col_i16(rows, row, 3),
+                .claim = (uint8_t)claim,
+                .path_len = PQgetlength(rows, row, 2),
+            };
+            hold.path = malloc((size_t)(hold.path_len ? hold.path_len : 1));
+            memcpy(hold.path, PQgetvalue(rows, row, 2), (size_t)hold.path_len);
+            lp_push(&out, hold);
+        }
+        PQclear(rows);
+    }
+    args_free(&args);
+    if (out.n > 1) qsort(out.v, out.n, sizeof(Hold), hold_order);
+    *nout = (int)out.n;
+    return out.v;
+}
+
 /* Upward GIN walk: candidate seat IDs -> seats = [seat_0, seat_1] -> meta (10 slots, endpoint=1) -> game G. */
 typedef struct { lp_id rec; int owner; int side; } SeatGameHit;
 typedef lp_vec(SeatGameHit) SeatGameHits;
@@ -623,7 +677,7 @@ static void games_from_seats(PGconn *pg, const lp_id *seat_ids, const int *seat_
     if (!nseats) return;
     lp_vec(lp_id) pairs = { 0 }; lp_vec(int) pair_owner = { 0 }; lp_vec(int) pair_side = { 0 };
     { int nh = 0, *hub = calloc(nseats * 2, sizeof(int));
-      Hold *h = holds_capped(pg, seat_ids, (int)nseats, CHESS_CAP, 0, 2, hub, &nh);
+      Hold *h = holds_obs(pg, seat_ids, (int)nseats, -1, (int16_t)LP_KIND_TUPLE, 0, hub, &nh);
       for (size_t i = 0; i < nseats; i++) if (owner_capped && hub[2 * i + 1]) owner_capped[seat_owner[i]] = 1;
       for (int k = 0; k < nh; k++) {
           if (h[k].src < 0 || (size_t)h[k].src >= nseats || h[k].claim) continue;
@@ -640,19 +694,32 @@ static void games_from_seats(PGconn *pg, const lp_id *seat_ids, const int *seat_
       holds_free(h, nh); free(hub); }
     if (!pairs.n) { lp_vec_free(&pairs); lp_vec_free(&pair_owner); lp_vec_free(&pair_side); return; }
 
-    /* Deduplicate seats IDs per (owner, seats_id) before probing meta. */
-    lp_vec(lp_id) u_pairs = { 0 }; lp_idmap *pair_idx = lp_idmap_sized(sizeof(int));
+    /* Deduplicate seats IDs and link each unique u_pair to all matching pairs indices in O(1). */
+    lp_vec(lp_id) u_pairs = { 0 }; lp_vec(int) pair_head = { 0 };
+    int *pair_next = malloc(sizeof(int) * pairs.n);
+    lp_idmap *pair_idx = lp_idmap_sized(sizeof(int));
     for (size_t i = 0; i < pairs.n; i++) {
         bool fr; size_t at = lp_idmap_put(pair_idx, &pairs.v[i], &fr);
-        if (fr) { *(int *)lp_idmap_at(pair_idx, at) = (int)u_pairs.n; lp_push(&u_pairs, pairs.v[i]); }
+        int u;
+        if (fr) {
+            u = (int)u_pairs.n;
+            *(int *)lp_idmap_at(pair_idx, at) = u;
+            lp_push(&u_pairs, pairs.v[i]);
+            lp_push(&pair_head, -1);
+        } else {
+            u = *(int *)lp_idmap_at(pair_idx, at);
+        }
+        pair_next[i] = pair_head.v[u];
+        pair_head.v[u] = (int)i;
     }
 
     lp_vec(lp_id) metas = { 0 }; lp_vec(int) meta_u = { 0 };
     { int nh = 0, *hub = calloc(u_pairs.n * 2, sizeof(int));
-      Hold *h = holds_endpoint(pg, u_pairs.v, (int)u_pairs.n, CHESS_CAP, 0, 2, 1, hub, &nh);
-      for (size_t i = 0; i < pairs.n; i++) {
-          int u = *(int *)lp_idmap_at(pair_idx, (size_t)lp_idmap_find(pair_idx, &pairs.v[i]));
-          if (owner_capped && hub[2 * u + 1]) owner_capped[pair_owner.v[i]] = 1;
+      Hold *h = holds_obs(pg, u_pairs.v, (int)u_pairs.n, -1, (int16_t)LP_KIND_TUPLE, 1, hub, &nh);
+      if (owner_capped) {
+          for (size_t u = 0; u < u_pairs.n; u++) if (hub[2 * u + 1]) {
+              for (int pi = pair_head.v[u]; pi >= 0; pi = pair_next[pi]) owner_capped[pair_owner.v[pi]] = 1;
+          }
       }
       for (int k = 0; k < nh; k++) {
           if (h[k].src < 0 || (size_t)h[k].src >= u_pairs.n || h[k].claim) continue;
@@ -665,16 +732,28 @@ static void games_from_seats(PGconn *pg, const lp_id *seat_ids, const int *seat_
       }
       holds_free(h, nh); free(hub); }
 
-    lp_vec(lp_id) u_metas = { 0 }; lp_idmap *meta_idx = lp_idmap_sized(sizeof(int));
+    lp_vec(lp_id) u_metas = { 0 }; lp_vec(int) meta_head = { 0 };
+    int *meta_next = metas.n ? malloc(sizeof(int) * metas.n) : NULL;
+    lp_idmap *meta_idx = lp_idmap_sized(sizeof(int));
     for (size_t i = 0; i < metas.n; i++) {
         bool fr; size_t at = lp_idmap_put(meta_idx, &metas.v[i], &fr);
-        if (fr) { *(int *)lp_idmap_at(meta_idx, at) = (int)u_metas.n; lp_push(&u_metas, metas.v[i]); }
+        int um;
+        if (fr) {
+            um = (int)u_metas.n;
+            *(int *)lp_idmap_at(meta_idx, at) = um;
+            lp_push(&u_metas, metas.v[i]);
+            lp_push(&meta_head, -1);
+        } else {
+            um = *(int *)lp_idmap_at(meta_idx, at);
+        }
+        meta_next[i] = meta_head.v[um];
+        meta_head.v[um] = (int)i;
     }
 
     if (u_metas.n) {
         int nh = 0, *hub = calloc(u_metas.n * 2, sizeof(int));
-        Hold *h = holds_capped(pg, u_metas.v, (int)u_metas.n, CHESS_CAP, 0, 2, hub, &nh);
-        /* Map u_meta -> list of metas indices -> u_pair -> pairs indices. */
+        Hold *h = holds_obs(pg, u_metas.v, (int)u_metas.n, -1, -1, 0, hub, &nh);
+        /* O(1) linked-list fanout: u_meta -> metas indices -> u_pair -> pairs indices. */
         for (int k = 0; k < nh; k++) {
             if (h[k].src < 0 || (size_t)h[k].src >= u_metas.n || h[k].claim) continue;
             Verts v = verts_of(h[k].path, (size_t)h[k].path_len);
@@ -682,64 +761,102 @@ static void games_from_seats(PGconn *pg, const lp_id *seat_ids, const int *seat_
                        || (v.n == 2 && v.said[0] == LP_SAID_TUPLE && lp_id_eq(&v.id[0], &u_metas.v[h[k].src]));
             verts_free(&v);
             if (!valid_g) continue;
-            const lp_id *mid = &u_metas.v[h[k].src];
-            for (size_t mi = 0; mi < metas.n; mi++) if (lp_id_eq(&metas.v[mi], mid)) {
-                const lp_id *pid = &u_pairs.v[meta_u.v[mi]];
-                for (size_t pi = 0; pi < pairs.n; pi++) if (lp_id_eq(&pairs.v[pi], pid)) {
+            for (int mi = meta_head.v[h[k].src]; mi >= 0; mi = meta_next[mi]) {
+                int up = meta_u.v[mi];
+                for (int pi = pair_head.v[up]; pi >= 0; pi = pair_next[pi]) {
                     lp_push(out, ((SeatGameHit){ h[k].entity, pair_owner.v[pi], pair_side.v[pi] }));
                 }
             }
         }
-        for (size_t mi = 0; mi < metas.n; mi++) {
-            int um = *(int *)lp_idmap_at(meta_idx, (size_t)lp_idmap_find(meta_idx, &metas.v[mi]));
-            if (owner_capped && hub[2 * um + 1]) {
-                const lp_id *pid = &u_pairs.v[meta_u.v[mi]];
-                for (size_t pi = 0; pi < pairs.n; pi++) if (lp_id_eq(&pairs.v[pi], pid)) owner_capped[pair_owner.v[pi]] = 1;
+        if (owner_capped) {
+            for (size_t um = 0; um < u_metas.n; um++) if (hub[2 * um + 1]) {
+                for (int mi = meta_head.v[um]; mi >= 0; mi = meta_next[mi]) {
+                    int up = meta_u.v[mi];
+                    for (int pi = pair_head.v[up]; pi >= 0; pi = pair_next[pi]) owner_capped[pair_owner.v[pi]] = 1;
+                }
             }
         }
         holds_free(h, nh); free(hub);
     }
 
-    lp_idmap_free(meta_idx); lp_vec_free(&u_metas); lp_vec_free(&metas); lp_vec_free(&meta_u);
-    lp_idmap_free(pair_idx); lp_vec_free(&u_pairs);
+    free(meta_next); lp_vec_free(&meta_head); lp_idmap_free(meta_idx); lp_vec_free(&u_metas); lp_vec_free(&metas); lp_vec_free(&meta_u);
+    free(pair_next); lp_vec_free(&pair_head); lp_idmap_free(pair_idx); lp_vec_free(&u_pairs);
     lp_vec_free(&pairs); lp_vec_free(&pair_owner); lp_vec_free(&pair_side);
 }
 
-/* Walk trunks down to record entities [rec, claims...] or rec. */
-static void walk_trunks_records(PGconn *pg, const lp_id *trunks, size_t ntrunks, Load *L){
-    typedef lp_vec(lp_id) Ids;
-    Ids level = { 0 }, held = { 0 };
+/* Stream-walk trunks down to record entities [rec, claims...] or rec in bounded batches with zero record cap. */
+typedef void (*RecordBatchFn)(PGconn *pg, const lp_id *recs, size_t n, int64_t order_base, void *ctx);
+static void flush_record_batch(PGconn *pg, Ids *held_batch, lp_idmap *rec_once, int64_t *order, RecordBatchFn fn, void *ctx){
+    if (!held_batch->n) return;
+    Paths hp; paths_read(pg, held_batch->v, held_batch->n, &hp);
+    Ids unwrapped = { 0 };
+    for (size_t i = 0; i < held_batch->n; i++) {
+        const Verts *v = path_at(&hp, &held_batch->v[i]); int claims = 0;
+        if (v) for (size_t k = 1; k < v->n; k++) claims |= v->said[k] == LP_SAID_CLAIM;
+        const lp_id *rid = claims ? &v->id[0] : &held_batch->v[i];
+        bool fresh; lp_idmap_put(rec_once, rid, &fresh);
+        if (fresh) lp_push(&unwrapped, *rid);
+    }
+    paths_free(&hp);
+    held_batch->n = 0;
+    if (unwrapped.n) {
+        fn(pg, unwrapped.v, unwrapped.n, *order, ctx);
+        *order += (int64_t)unwrapped.n;
+    }
+    lp_vec_free(&unwrapped);
+}
+static void walk_trunks_stream(PGconn *pg, const lp_id *trunks, size_t ntrunks, RecordBatchFn fn, void *ctx){
+    Ids level = { 0 }, held_batch = { 0 };
     lp_idmap *seen = lp_idmap_new();
+    lp_idmap *rec_once = lp_idmap_new();
+    int64_t order = 0;
     for (size_t i = 0; i < ntrunks; i++) {
         bool fresh; lp_idmap_put(seen, &trunks[i], &fresh);
         if (fresh) lp_push(&level, trunks[i]);
     }
-    for (int depth = 0; depth < WALK_DEPTH && level.n && held.n < GAMES_MAX; depth++) {
-        Paths lp; paths_read(pg, level.v, level.n, &lp); Ids next = { 0 };
-        for (size_t i = 0; i < level.n; i++) {
-            const Verts *v = path_at(&lp, &level.v[i]); if (!v) continue;
-            for (size_t k = 0; k < v->n && held.n < GAMES_MAX; k++) {
-                if (v->said[k] != LP_SAID_RECORD && v->said[k] != LP_SAID_HOLDS && !(v->said[k] == 0 && depth < 2 && k > 0)) continue;
-                bool fresh; lp_idmap_put(seen, &v->id[k], &fresh); if (!fresh) continue;
-                if (v->said[k] == LP_SAID_RECORD) lp_push(&held, v->id[k]); else lp_push(&next, v->id[k]);
+    for (int depth = 0; depth < WALK_DEPTH && level.n; depth++) {
+        Ids next = { 0 };
+        for (size_t off = 0; off < level.n; off += RECORD_BATCH) {
+            size_t chunk = level.n - off < RECORD_BATCH ? level.n - off : RECORD_BATCH;
+            Paths lp; paths_read(pg, level.v + off, chunk, &lp);
+            for (size_t i = 0; i < chunk; i++) {
+                const Verts *v = path_at(&lp, &level.v[off + i]); if (!v) continue;
+                for (size_t k = 0; k < v->n; k++) {
+                    if (v->said[k] != LP_SAID_RECORD && v->said[k] != LP_SAID_HOLDS && !(v->said[k] == 0 && depth < 3)) continue;
+                    bool fresh; lp_idmap_put(seen, &v->id[k], &fresh); if (!fresh) continue;
+                    if (v->said[k] == LP_SAID_RECORD) {
+                        lp_push(&held_batch, v->id[k]);
+                        if (held_batch.n >= RECORD_BATCH) flush_record_batch(pg, &held_batch, rec_once, &order, fn, ctx);
+                    } else {
+                        lp_push(&next, v->id[k]);
+                    }
+                }
             }
+            paths_free(&lp);
         }
-        paths_free(&lp); lp_vec_free(&level); level = next;
+        lp_vec_free(&level); level = next;
     }
-    lp_vec_free(&level); lp_idmap_free(seen);
-    Paths hp; paths_read(pg, held.v, held.n, &hp);
-    lp_idmap *rec_once = lp_idmap_new();
-    for (size_t i = 0; i < held.n; i++) {
-        const Verts *v = path_at(&hp, &held.v[i]); int claims = 0;
-        if (v) for (size_t k = 1; k < v->n; k++) claims |= v->said[k] == LP_SAID_CLAIM;
-        const lp_id *rid = claims ? &v->id[0] : &held.v[i];
-        bool fresh; lp_idmap_put(rec_once, rid, &fresh);
-        if (fresh) { Game *g = game_add(L, rid); g->order = (int64_t)i; }
+    flush_record_batch(pg, &held_batch, rec_once, &order, fn, ctx);
+    lp_vec_free(&level); lp_vec_free(&held_batch); lp_idmap_free(seen); lp_idmap_free(rec_once);
+}
+static void collect_records_batch(PGconn *pg, const lp_id *recs, size_t n, int64_t order_base, void *ctx){
+    (void)pg;
+    Load *L = (Load *)ctx;
+    for (size_t i = 0; i < n; i++) {
+        Game *g = game_add(L, &recs[i]);
+        g->order = order_base + (int64_t)i;
     }
-    lp_idmap_free(rec_once); paths_free(&hp); lp_vec_free(&held);
+}
+static void walk_trunks_records(PGconn *pg, const lp_id *trunks, size_t ntrunks, Load *L){
+    walk_trunks_stream(pg, trunks, ntrunks, collect_records_batch, L);
 }
 
-/* Probe witness trunks along their single first-record spine (<= 1 ID per witness per depth) to select only witnesses
+static int ids_contains(const Ids *v, const lp_id *id){
+    for (size_t i = 0; i < v->n; i++) if (lp_id_eq(&v->v[i], id)) return 1;
+    return 0;
+}
+
+/* Probe witness trunks for up to WITNESS_SAMPLE candidate records per witness to select only witnesses
  * whose records are chess games with player seats, never scanning non-chess corpora (OEWN, Unicode, etc.). */
 static void discover_chess_game_witnesses(PGconn *pg, Ids *chess_trunks){
     char err[256];
@@ -748,62 +865,104 @@ static void discover_chess_game_witnesses(PGconn *pg, Ids *chess_trunks){
     int nw = PQntuples(q);
     if (nw <= 0) { PQclear(q); return; }
     lp_id *roots = malloc(sizeof(lp_id) * (size_t)nw);
-    lp_id *cur = malloc(sizeof(lp_id) * (size_t)nw);
-    uint8_t *done = calloc((size_t)nw, 1); /* 0 walking, 1 found RECORD, 2 dead */
-    for (int i = 0; i < nw; i++) roots[i] = cur[i] = *col_id(q, i, 0);
+    Ids *front = calloc((size_t)nw, sizeof(Ids));
+    Ids *recs = calloc((size_t)nw, sizeof(Ids));
+    for (int i = 0; i < nw; i++) {
+        roots[i] = *col_id(q, i, 0);
+        lp_push(&front[i], roots[i]);
+    }
     PQclear(q);
 
     for (int depth = 0; depth < WALK_DEPTH; depth++) {
-        lp_vec(lp_id) ask = { 0 };
-        for (int i = 0; i < nw; i++) if (done[i] == 0) lp_push(&ask, cur[i]);
+        Ids ask = { 0 };
+        for (int i = 0; i < nw; i++) {
+            if (recs[i].n >= WITNESS_SAMPLE || !front[i].n) continue;
+            for (size_t j = 0; j < front[i].n; j++) lp_push(&ask, front[i].v[j]);
+        }
         if (!ask.n) { lp_vec_free(&ask); break; }
         Paths lp; paths_read(pg, ask.v, ask.n, &lp); lp_vec_free(&ask);
         for (int i = 0; i < nw; i++) {
-            if (done[i] != 0) continue;
-            const Verts *v = path_at(&lp, &cur[i]);
-            if (!v || !v->n) { done[i] = 2; continue; }
-            int moved = 0;
-            for (size_t k = 0; k < v->n; k++) {
-                if (v->said[k] == LP_SAID_RECORD) { cur[i] = v->id[k]; done[i] = 1; moved = 1; break; }
-                if (v->said[k] == LP_SAID_HOLDS || (v->said[k] == 0 && depth < 2 && k > 0)) { cur[i] = v->id[k]; moved = 1; break; }
+            if (recs[i].n >= WITNESS_SAMPLE || !front[i].n) continue;
+            Ids next = { 0 };
+            for (size_t j = 0; j < front[i].n && recs[i].n < WITNESS_SAMPLE; j++) {
+                const Verts *v = path_at(&lp, &front[i].v[j]);
+                if (!v || !v->n) continue;
+                for (size_t k = 0; k < v->n && recs[i].n < WITNESS_SAMPLE; k++) {
+                    if (v->said[k] == LP_SAID_RECORD) {
+                        if (!ids_contains(&recs[i], &v->id[k])) lp_push(&recs[i], v->id[k]);
+                    } else if ((v->said[k] == LP_SAID_HOLDS || (v->said[k] == 0 && depth < 3)) && next.n < WITNESS_SAMPLE) {
+                        if (!ids_contains(&next, &v->id[k])) lp_push(&next, v->id[k]);
+                    }
+                }
             }
-            if (!moved) done[i] = 2;
+            lp_vec_free(&front[i]);
+            front[i] = next;
         }
         paths_free(&lp);
     }
 
-    lp_vec(lp_id) sample = { 0 };
-    for (int i = 0; i < nw; i++) if (done[i] == 1) lp_push(&sample, cur[i]);
+    Ids sample = { 0 };
+    for (int i = 0; i < nw; i++) for (size_t j = 0; j < recs[i].n; j++) lp_push(&sample, recs[i].v[j]);
     if (sample.n) {
         Paths sp; paths_init(&sp);
         paths_add_ids(pg, sample.v, sample.n, &sp);
-        lp_vec(lp_id) inner = { 0 };
-        for (int i = 0; i < nw; i++) if (done[i] == 1) {
-            const Verts *v = path_at(&sp, &cur[i]);
+        Ids inner = { 0 };
+        for (int i = 0; i < nw; i++) for (size_t j = 0; j < recs[i].n; j++) {
+            const Verts *v = path_at(&sp, &recs[i].v[j]);
             int claims = 0;
             if (v) for (size_t k = 1; k < v->n; k++) claims |= v->said[k] == LP_SAID_CLAIM;
-            if (claims) { cur[i] = v->id[0]; lp_push(&inner, cur[i]); }
+            if (claims) { recs[i].v[j] = v->id[0]; lp_push(&inner, recs[i].v[j]); }
         }
         paths_add_ids(pg, inner.v, inner.n, &sp); inner.n = 0;
-        for (int i = 0; i < nw; i++) if (done[i] == 1) {
-            const Verts *gv = path_at(&sp, &cur[i]);
+        for (int i = 0; i < nw; i++) for (size_t j = 0; j < recs[i].n; j++) {
+            const Verts *gv = path_at(&sp, &recs[i].v[j]);
             if (gv && gv->n >= 2 && gv->said[0] == LP_SAID_TUPLE) lp_push(&inner, gv->id[0]);
             if (gv && gv->n >= 2 && gv->said[1] == LP_SAID_TUPLE) lp_push(&inner, gv->id[1]);
         }
         paths_add_ids(pg, inner.v, inner.n, &sp); lp_vec_free(&inner);
-        for (int i = 0; i < nw; i++) if (done[i] == 1) {
-            const Verts *gv = path_at(&sp, &cur[i]);
-            const Verts *m0 = gv && gv->n == 2 && gv->said[0] == LP_SAID_TUPLE ? path_at(&sp, &gv->id[0]) : NULL;
-            const Verts *m1 = gv && gv->n >= 2 && gv->n <= 4 && gv->said[1] == LP_SAID_TUPLE ? path_at(&sp, &gv->id[1]) : NULL;
-            if (is_meta_verts(m0) || is_meta_verts(m1)) lp_push(chess_trunks, roots[i]);
+        for (int i = 0; i < nw; i++) {
+            int is_chess = 0;
+            for (size_t j = 0; j < recs[i].n && !is_chess; j++) {
+                const Verts *gv = path_at(&sp, &recs[i].v[j]);
+                const Verts *m0 = gv && gv->n == 2 && gv->said[0] == LP_SAID_TUPLE ? path_at(&sp, &gv->id[0]) : NULL;
+                const Verts *m1 = gv && gv->n >= 2 && gv->n <= 4 && gv->said[1] == LP_SAID_TUPLE ? path_at(&sp, &gv->id[1]) : NULL;
+                if (is_meta_verts(m0) || is_meta_verts(m1)) is_chess = 1;
+            }
+            if (is_chess) lp_push(chess_trunks, roots[i]);
         }
         paths_free(&sp);
     }
     lp_vec_free(&sample);
-    free(roots); free(cur); free(done);
+    for (int i = 0; i < nw; i++) { lp_vec_free(&front[i]); lp_vec_free(&recs[i]); }
+    free(front); free(recs); free(roots);
 }
 
 typedef struct { lp_id name; long games; uint8_t capped; uint8_t has_fide; } PlayerEntry;
+typedef lp_vec(PlayerEntry) RosterVec;
+typedef struct { RosterVec *roster; lp_idmap *by_name; } RosterTallyCtx;
+static void tally_roster_batch(PGconn *pg, const lp_id *recs, size_t n, int64_t order_base, void *ctx){
+    (void)order_base;
+    RosterTallyCtx *rc = (RosterTallyCtx *)ctx;
+    Load batch = { 0 };
+    for (size_t i = 0; i < n; i++) game_add(&batch, &recs[i]);
+    games_load_mode(pg, &batch, 0);
+    for (size_t i = 0; i < batch.n; i++) {
+        const Game *g = &batch.g[i];
+        for (int s = 0; s < 2; s++) {
+            if (!g->seat[s].has_name || cp_is(&g->seat[s].name, '?') || cp_is(&g->seat[s].name, '-')) continue;
+            /* Avoid double-counting self-play in one game. */
+            if (s == 1 && g->seat[0].has_name && lp_id_eq(&g->seat[0].name, &g->seat[1].name)) continue;
+            bool nf; size_t slot = lp_idmap_put(rc->by_name, &g->seat[s].name, &nf);
+            if (nf) {
+                *(int *)lp_idmap_at(rc->by_name, slot) = (int)rc->roster->n;
+                PlayerEntry *pe = lp_vec_add(rc->roster);
+                memset(pe, 0, sizeof *pe); pe->name = g->seat[s].name;
+            }
+            rc->roster->v[*(int *)lp_idmap_at(rc->by_name, slot)].games++;
+        }
+    }
+    load_free(&batch);
+}
 static int player_entry_cmp(const void *a, const void *b){
     const PlayerEntry *x = (const PlayerEntry *)a, *y = (const PlayerEntry *)b;
     if (x->games != y->games) return x->games > y->games ? -1 : 1;
@@ -819,7 +978,7 @@ void on_chess_players(int c, const char *body){
     if (!fide_ready()) { api_http(c, 500, "{\"error\":\"tier0\"}"); return; }
     PGconn *pg = api_db(); if (!pg) { unavailable(c); return; }
 
-    lp_vec(PlayerEntry) roster = { 0 };
+    RosterVec roster = { 0 };
     lp_idmap *by_name = lp_idmap_sized(sizeof(int));
 
     if (*search) {
@@ -853,14 +1012,14 @@ void on_chess_players(int c, const char *body){
 
         lp_vec(lp_id) seat_ids = { 0 }; lp_vec(int) seat_owner = { 0 };
         { int nh = 0, *hub = calloc(values.n * 2, sizeof(int));
-          Hold *h = holds_capped(pg, values.v, (int)values.n, NAME_CAP, 0, 2, hub, &nh);
+          Hold *h = holds_obs(pg, values.v, (int)values.n, -1, (int16_t)LP_KIND_TUPLE, 0, hub, &nh);
           lp_strmap *seat_seen = lp_strmap_sized(1);
           for (int k = 0; k < nh; k++) {
               if (h[k].src < 0 || (size_t)h[k].src >= values.n || h[k].claim) continue;
               Verts sv = verts_of(h[k].path, (size_t)h[k].path_len);
               if (sv.n == 2 || sv.n == 3) {
                   int plain = (sv.n == 2 && sv.said[0] == 0 && sv.said[1] == 0)
-                           || (sv.n == 3 && sv.said[0] == LP_SAID_TUPLE && sv.said[1] == 0 && sv.said[2] == 0);
+                           || (sv.n == 3 && (sv.said[0] == 0 || sv.said[0] == LP_SAID_TUPLE) && sv.said[1] == 0 && sv.said[2] == 0);
                   size_t ni = sv.n == 3 ? 1 : 0;
                   int matched = plain && (lp_id_eq(&sv.id[ni], &values.v[h[k].src]) || (sv.n == 3 && lp_id_eq(&sv.id[0], &values.v[h[k].src])));
                   const lp_id *nm = &sv.id[ni];
@@ -882,6 +1041,15 @@ void on_chess_players(int c, const char *body){
               }
               verts_free(&sv);
           }
+          if (hub[1] && !cp_is(&sid, '?') && !cp_is(&sid, '-')) {
+              bool nf; size_t slot = lp_idmap_put(by_name, &sid, &nf);
+              if (nf) {
+                  *(int *)lp_idmap_at(by_name, slot) = (int)roster.n;
+                  PlayerEntry *pe = lp_vec_add(&roster);
+                  memset(pe, 0, sizeof *pe); pe->name = sid;
+              }
+              roster.v[*(int *)lp_idmap_at(by_name, slot)].capped = 1;
+          }
           lp_strmap_free(seat_seen); holds_free(h, nh); free(hub); }
         lp_vec_free(&values);
 
@@ -897,39 +1065,20 @@ void on_chess_players(int c, const char *body){
             }
             for (size_t i = 0; i < roster.n; i++) roster.v[i].capped |= ocap[i];
             lp_strmap_free(og_seen); lp_vec_free(&hits); free(ocap);
-
-            /* Prune candidate super-strings that were never in an actual chess game or FIDE seat. */
-            size_t keep = 0;
-            for (size_t i = 0; i < roster.n; i++) if (roster.v[i].games > 0 || roster.v[i].has_fide) roster.v[keep++] = roster.v[i];
-            roster.n = keep;
-        } else {
-            roster.n = 0;
         }
+        /* Prune candidate super-strings that were never in an actual chess game, FIDE seat, or capped exact hit. */
+        size_t keep = 0;
+        for (size_t i = 0; i < roster.n; i++)
+            if (roster.v[i].games > 0 || roster.v[i].has_fide || roster.v[i].capped) roster.v[keep++] = roster.v[i];
+        roster.n = keep;
         lp_vec_free(&seat_ids); lp_vec_free(&seat_owner);
     } else {
-        /* Unfiltered roster: walk chess game witnesses down to game records and tally distinct games per player. */
+        /* Unfiltered roster: stream-walk all chess game witnesses in bounded batches and tally distinct games per player. */
         Ids trunks = { 0 };
         discover_chess_game_witnesses(pg, &trunks);
         if (trunks.n) {
-            Load L = { 0 };
-            walk_trunks_records(pg, trunks.v, trunks.n, &L);
-            games_load_mode(pg, &L, 0);
-            for (size_t i = 0; i < L.n; i++) {
-                const Game *g = &L.g[i];
-                for (int s = 0; s < 2; s++) {
-                    if (!g->seat[s].has_name || cp_is(&g->seat[s].name, '?') || cp_is(&g->seat[s].name, '-')) continue;
-                    /* Avoid double-counting self-play in one game. */
-                    if (s == 1 && g->seat[0].has_name && lp_id_eq(&g->seat[0].name, &g->seat[1].name)) continue;
-                    bool nf; size_t slot = lp_idmap_put(by_name, &g->seat[s].name, &nf);
-                    if (nf) {
-                        *(int *)lp_idmap_at(by_name, slot) = (int)roster.n;
-                        PlayerEntry *pe = lp_vec_add(&roster);
-                        memset(pe, 0, sizeof *pe); pe->name = g->seat[s].name;
-                    }
-                    roster.v[*(int *)lp_idmap_at(by_name, slot)].games++;
-                }
-            }
-            load_free(&L);
+            RosterTallyCtx rc = { &roster, by_name };
+            walk_trunks_stream(pg, trunks.v, trunks.n, tally_roster_batch, &rc);
         }
         lp_vec_free(&trunks);
     }
@@ -974,7 +1123,7 @@ static void emit_record(lp_buf *o, const char *key, const Record *r){
     long scored = r->wins + r->draws + r->losses;
     lp_buf_fmt(o, ",\"%s\":{\"games\":%ld,\"wins\":%ld,\"draws\":%ld,\"losses\":%ld,\"unscored\":%ld,\"score\":",
                key, r->games, r->wins, r->draws, r->losses, r->unscored);
-    if (scored) lp_buf_fmt(o, "%.6g}", (double)r->wins + r->draws / 2.0); else lp_buf_cstr(o, "null}");
+    if (scored) lp_buf_fmt(o, "%.6g}", ((double)r->wins + r->draws / 2.0) / (double)scored); else lp_buf_cstr(o, "null}");
 }
 
 /* POST /v1/chess_player {name, limit, offset, opponents} */
@@ -996,15 +1145,17 @@ void on_chess_player(int c, const char *body){
         lp_push(&keys, fnode);
     }
 
+    uint8_t capped = 0;
     lp_vec(lp_id) seat_ids = { 0 }; lp_vec(int) seat_owner = { 0 };
     { int nh = 0, hub[4] = { 0 };
-      Hold *h = holds_capped(pg, keys.v, (int)keys.n, CHESS_CAP, 0, 2, hub, &nh);
+      Hold *h = holds_obs(pg, keys.v, (int)keys.n, -1, (int16_t)LP_KIND_TUPLE, 0, hub, &nh);
+      for (size_t i = 0; i < keys.n; i++) if (hub[2 * i + 1]) capped = 1;
       lp_idmap *once = lp_idmap_new();
       for (int k = 0; k < nh; k++) {
           if (h[k].src < 0 || (size_t)h[k].src >= keys.n || h[k].claim) continue;
           Verts sv = verts_of(h[k].path, (size_t)h[k].path_len);
           int match = (sv.n == 2 && sv.said[0] == 0 && sv.said[1] == 0 && lp_id_eq(&sv.id[0], &value))
-                   || (sv.n == 3 && sv.said[0] == LP_SAID_TUPLE && sv.said[1] == 0 && sv.said[2] == 0
+                   || (sv.n == 3 && (sv.said[0] == 0 || sv.said[0] == LP_SAID_TUPLE) && sv.said[1] == 0 && sv.said[2] == 0
                        && (lp_id_eq(&sv.id[1], &value) || (keys.n == 2 && lp_id_eq(&sv.id[0], &keys.v[1]))));
           verts_free(&sv);
           if (!match) continue;
@@ -1017,13 +1168,16 @@ void on_chess_player(int c, const char *body){
     Load L = { 0 }; L.rd = reader_new(pg);
     if (seat_ids.n) {
         SeatGameHits hits = { 0 };
-        games_from_seats(pg, seat_ids.v, seat_owner.v, seat_ids.n, &hits, NULL);
-        lp_idmap *seen_g = lp_idmap_new();
-        for (size_t i = 0; i < hits.n && L.n < GAMES_MAX; i++) {
-            bool fr; lp_idmap_put(seen_g, &hits.v[i].rec, &fr);
+        games_from_seats(pg, seat_ids.v, seat_owner.v, seat_ids.n, &hits, &capped);
+        lp_strmap *seen_gs = lp_strmap_sized(1);
+        for (size_t i = 0; i < hits.n; i++) {
+            uint8_t key[17];
+            memcpy(key, hits.v[i].rec.b, 16);
+            key[16] = (uint8_t)(hits.v[i].side & 1);
+            bool fr; lp_strmap_put(seen_gs, key, sizeof key, &fr);
             if (fr) game_add(&L, &hits.v[i].rec)->side = hits.v[i].side;
         }
-        lp_idmap_free(seen_g); lp_vec_free(&hits);
+        lp_strmap_free(seen_gs); lp_vec_free(&hits);
     }
     lp_vec_free(&seat_ids); lp_vec_free(&seat_owner);
     games_load(pg, &L);
@@ -1065,6 +1219,7 @@ void on_chess_player(int c, const char *body){
 
     size_t *idx = ordered(&L); lp_buf o = { 0 };
     lp_buf_cstr(&o, "{\"name\":"); emit_str(&o, name);
+    lp_buf_fmt(&o, ",\"games_complete\":%s", capped ? "false" : "true");
     emit_record(&o, "overall", &all); emit_record(&o, "as_white", &by[0]); emit_record(&o, "as_black", &by[1]);
     if (elos.n > 1) qsort(elos.v, elos.n, sizeof(Elo), elo_cmp);
     if (rivals.n > 1) qsort(rivals.v, rivals.n, sizeof(Rival), rival_cmp);
@@ -1085,7 +1240,7 @@ void on_chess_player(int c, const char *body){
         const Record *rr = &rivals.v[i].r; long scored = rr->wins + rr->draws + rr->losses;
         lp_buf_fmt(&o, ",\"games\":%ld,\"wins\":%ld,\"draws\":%ld,\"losses\":%ld,\"unscored\":%ld,\"score\":",
                    rr->games, rr->wins, rr->draws, rr->losses, rr->unscored);
-        if (scored) lp_buf_fmt(&o, "%.6g}", (double)rr->wins + rr->draws / 2.0); else lp_buf_cstr(&o, "null}");
+        if (scored) lp_buf_fmt(&o, "%.6g}", ((double)rr->wins + rr->draws / 2.0) / (double)scored); else lp_buf_cstr(&o, "null}");
     }
     lp_buf_cstr(&o, "]");
     lp_buf_fmt(&o, ",\"total\":%zu,\"offset\":%d,\"games\":", L.n, offset);
