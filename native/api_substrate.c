@@ -216,6 +216,19 @@ static void emit_down(lp_buf *b, const Down *d, int fan) {
     lp_buf_byte(b, '}');
 }
 
+typedef struct {
+    int idx;
+    double conf;
+} SearchClaimOrder;
+
+static int search_claim_order_cmp(const void *a, const void *b) {
+    const SearchClaimOrder *x = (const SearchClaimOrder *)a;
+    const SearchClaimOrder *y = (const SearchClaimOrder *)b;
+    if (x->conf < y->conf) return 1;
+    if (x->conf > y->conf) return -1;
+    return (x->idx > y->idx) - (x->idx < y->idx);
+}
+
 void on_search(int c, const char *body) {
     char text[8192], idbuf[64];
     lp_ref trunk, parts[64];
@@ -263,8 +276,11 @@ void on_search(int c, const char *body) {
     if(!np && recorded>=0)trunk.tier=(uint8_t)recorded;
     t0=os_monotonic_ns();int nh=0;
     /* Cache membership supplies canonical content, never observations. Read
-     * reverse references from PostgreSQL using its stored tier, if present. */
-    Hold *h=holds_above(pg,&trunk.id,1,recorded,0,1,&nh);
+     * reverse references from PostgreSQL with a hub cap so high-fanout hubs
+     * (e.g. universal-dependencies POS tags or Tier-0 scalars) return in ms. */
+    int hold_cap = fan > 4096 ? fan : 4096;
+    int root_hub[2] = { 0, 0 };
+    Hold *h=holds_capped(pg,&trunk.id,1,hold_cap,1,3,root_hub,&nh);
     PGresult *self=db_call_try(pg,LP_SQL_PHYSICALITIES_BY_ID,&sa,err,sizeof err);
     args_free(&sa);
     if(!self){
@@ -316,7 +332,8 @@ void on_search(int c, const char *body) {
     }
     for (int i = 0; i < ndown; i++) {
         if (down[i].cp >= 0) continue;
-        down[i].h = holds_above(pg,&down[i].id, 1, down[i].tier, 0, 1, &down[i].nh);
+        int dhub[2] = { 0, 0 };
+        down[i].h = holds_capped(pg,&down[i].id, 1, hold_cap, 1, 3, dhub, &down[i].nh);
         int nc = 0;
         for (int k = 0; k < down[i].nh; k++) nc += down[i].h[k].claim;
         lp_id *cids2 = malloc(sizeof(lp_id) * (size_t)(nc + 1));
@@ -352,20 +369,18 @@ void on_search(int c, const char *body) {
     }
     free(tiers);holds_free(paths,npaths);lp_vec_free(&children);lp_vec_free(&slots);lp_vec_free(&roots);
     double db_ms = (double)(os_monotonic_ns() - t0) / 1e6;
-    int *order = malloc(sizeof(int) * (size_t)(nh ? nh : 1));
-    double *conf = calloc((size_t)(nh ? nh : 1), sizeof(double));
+    SearchClaimOrder *order = malloc(sizeof(SearchClaimOrder) * (size_t)(nh ? nh : 1));
     int nco = 0, noo = 0;
     for (int i = 0; i < nh; i++) {
-        if (h[i].claim && h[i].stood) conf[i] = lp_confidence(&h[i].r, 2.0);
-        if (h[i].claim) order[nco++] = i;
-        else noo++;
+        if (h[i].claim) {
+            order[nco].idx = i;
+            order[nco].conf = h[i].stood ? lp_confidence(&h[i].r, 2.0) : 0.0;
+            nco++;
+        } else {
+            noo++;
+        }
     }
-    for (int a = 1; a < nco; a++) {
-        int k = order[a];
-        int b = a;
-        while (b > 0 && conf[order[b - 1]] < conf[k]) { order[b] = order[b - 1]; b--; }
-        order[b] = k;
-    }
+    if (nco > 1) qsort(order, (size_t)nco, sizeof(SearchClaimOrder), search_claim_order_cmp);
     int ncret = nco, noret = noo;
     if (fan > 0) {
         if (ncret > fan) ncret = fan;
@@ -404,14 +419,14 @@ void on_search(int c, const char *body) {
     lp_buf_cstr(&out, "],\"claims\":[");
     int shown = 0;
     for (int i = 0; i < ncret; i++) {
-        Hold *s = &h[order[i]];
+        Hold *s = &h[order[i].idx];
         char eid[33];
         api_hex_id(&s->entity, eid);
         int nids = 0;
         lp_buf_fmt(&out,
                 "%s{\"entity\":\"%s\",\"tier\":%d,\"stood\":%s,\"confidence\":%.6f,"
                 "\"rating\":%.3f,\"deviation\":%.3f,\"volatility\":%.6f,\"matches\":%" PRId64 ",\"constituents\":",
-                shown ? "," : "", eid, (int)s->tier, s->stood ? "true" : "false", conf[order[i]],
+                shown ? "," : "", eid, (int)s->tier, s->stood ? "true" : "false", order[i].conf,
                 s->r.rating, s->r.deviation, s->r.volatility, s->matches);
         emit_ids(&out, s->path, s->path_len, &nids);
         lp_buf_fmt(&out, ",\"n\":%d}", nids);
@@ -461,9 +476,10 @@ void on_search(int c, const char *body) {
         lp_idmap *names=lp_idmap_new();lp_idmap_put(names,&trunk.id,NULL);
         for(int i=0;i<natt;i++)lp_idmap_put(names,&att[i].trunk,NULL);
         for(int i=0;i<ndown;i++)lp_idmap_put(names,&down[i].id,NULL);
+        uint8_t *claim_wanted = calloc((size_t)(nh ? nh : 1), 1);
+        for(int k=0;k<ncret;k++) claim_wanted[order[k].idx]=1;
         for(int i=0;i<nh;i++){
-            int wanted=h[i].claim?0:1;
-            if(h[i].claim)for(int k=0;k<ncret;k++)if(order[k]==i){wanted=1;break;}
+            int wanted=h[i].claim?claim_wanted[i]:1;
             if(!wanted)continue;
             lp_idmap_put(names,&h[i].entity,NULL);
             size_t count=lp_path_ids(h[i].path,(size_t)h[i].path_len,NULL,0);
@@ -492,7 +508,7 @@ void on_search(int c, const char *body) {
             lp_json_str(&out,value,strlen(value));lp_buf_byte(&out,'}');free(value);
         }
         lp_buf_fmt(&out,"],\"labels_complete\":%s",lp_idmap_count(names)<=1024?"true":"false");
-        reader_free(rd);lp_idmap_free(names);
+        reader_free(rd);lp_idmap_free(names);free(claim_wanted);
     }
     lp_buf_byte(&out,'}');
     PQclear(self);
@@ -500,7 +516,6 @@ void on_search(int c, const char *body) {
     free(att);
     free(cids);
     free(order);
-    free(conf);
     holds_free(h, nh);
     downs_free(down, ndown);
     api_reply_buf(c, 200, &out);

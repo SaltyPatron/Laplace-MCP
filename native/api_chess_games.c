@@ -1716,15 +1716,16 @@ void on_chess_player(int c, const char *body){
         fide_val = fide_param;
     }
 
-    char lim_s[16], off_s[16], opp_s[16];
-    snprintf(lim_s, sizeof lim_s, "%d", limit);
-    snprintf(off_s, sizeof off_s, "%d", offset);
-    snprintf(opp_s, sizeof opp_s, "%d", opponents);
-    const char *params[5] = { (const char *)arr.b, fide_val, lim_s, off_s, opp_s };
-
-    PGresult *res = PQexecParams(pg,
-        "SELECT public.laplace_chess_player($1::bytea[], $2::bytea, $3::int4, $4::int4, $5::int4)",
-        5, NULL, params, NULL, NULL, 0);
+    Args cp_args = { 0 };
+    arg_text(&cp_args, (const char *)arr.b);
+    if (fide_val) arg_text(&cp_args, fide_val);
+    else arg_null(&cp_args);
+    arg_i32(&cp_args, limit);
+    arg_i32(&cp_args, offset);
+    arg_i32(&cp_args, opponents);
+    char cp_err[256];
+    PGresult *res = db_call_try(pg, LP_SQL_CHESS_PLAYER, &cp_args, cp_err, sizeof cp_err);
+    args_free(&cp_args);
     lp_buf_free(&arr);
 
     if (!res || PQresultStatus(res) != PGRES_TUPLES_OK || PQntuples(res) != 1 || PQgetisnull(res, 0, 0)) {

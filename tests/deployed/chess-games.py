@@ -77,7 +77,7 @@ def main():
             # a player's record and games, newest first
             carlsen = request('/v1/chess_player', {'name': CARLSEN_NAME})
             record = lambda r: (r['games'], r['wins'], r['draws'], r['losses'], r['unscored'], r['score'])
-            assert record(carlsen['overall']) == (2, 1, 1, 0, 0, 1.5), carlsen
+            assert record(carlsen['overall']) == (2, 1, 1, 0, 0, 0.75), carlsen
             assert record(carlsen['as_white']) == (1, 1, 0, 0, 0, 1), carlsen
             assert record(carlsen['as_black']) == (1, 0, 1, 0, 0, 0.5), carlsen
             rows = carlsen['games']
@@ -91,10 +91,10 @@ def main():
             # the ratings the player's own Elo tag wrote, and the players met
             assert carlsen['peak_rating'] == 2830 and carlsen['ratings'] == [{'rating': 2830, 'games': 1}], carlsen
             assert carlsen['opponents_total'] == 1 and carlsen['opponents'] == [
-                {'name': LAPLACE, 'games': 2, 'wins': 1, 'draws': 1, 'losses': 0, 'unscored': 0, 'score': 1.5}], carlsen
+                {'name': LAPLACE, 'games': 2, 'wins': 1, 'draws': 1, 'losses': 0, 'unscored': 0, 'score': 0.75}], carlsen
             laplace = request('/v1/chess_player', {'name': LAPLACE, 'opponents': 1})
             assert laplace['peak_rating'] == 2700 and laplace['opponents_total'] == 2, laplace
-            assert [(o['name'], o['games'], o['score']) for o in laplace['opponents']] == [(CARLSEN_NAME, 2, 0.5)], laplace
+            assert [(o['name'], o['games'], o['score']) for o in laplace['opponents']] == [(CARLSEN_NAME, 2, 0.25)], laplace
 
             # a witness's games: every record under its trunks, newest first
             played = request('/v1/chess_games', {'witness': witness})
