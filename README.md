@@ -1,3 +1,3 @@
 # Laplace-MCP
 
-Documentation: [Laplace-Wiki](https://github.com/SaltyPatron/Laplace-Wiki/tree/main/Repositories/Laplace-MCP).
+Documentation: [Laplace-Wiki — Laplace-MCP Reference](https://github.com/SaltyPatron/Laplace-Wiki/blob/main/Reference/Laplace-MCP.md).
