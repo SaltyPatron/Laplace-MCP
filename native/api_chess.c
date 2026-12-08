@@ -27,6 +27,7 @@ typedef struct {
     Named *named; size_t nnamed; lp_idmap *at;    /* every named position the read reached; position -> its index */
     Route *routes; size_t nroutes, croutes;
     uint8_t *in_book;                             /* per key: held by a recorded line (not the one excluded), or a hub */
+    long self_claims;                             /* exact-position opening name/ECO claims on keys[0] */
     Reader *rd;
 } Book;
 
@@ -120,6 +121,7 @@ static int book_read(PGconn *pg, const lp_id *keys, int nkeys, int routes, const
                 int is_name = (pi == 0) && lp_id_eq(&part[1], &name_predicate);
                 int is_eco  = (pi == 1) && lp_id_eq(&part[1], &eco_predicate);
                 if (!is_name && !is_eco) continue;
+                if (h[k].src == 0) b->self_claims++;
                 bool fresh; size_t slot = lp_idmap_put(b->at, &part[0], &fresh); int *index = lp_idmap_at(b->at, slot);
                 if (fresh) { if (b->nnamed == ncap) { ncap = ncap ? ncap * 2 : 64; b->named = realloc(b->named, sizeof(Named) * ncap); }
                     memset(&b->named[b->nnamed], 0, sizeof(Named)); b->named[b->nnamed].position = part[0]; b->named[b->nnamed].plies = -1; *index = (int)b->nnamed++; }
@@ -206,10 +208,12 @@ void on_chess_position(int c, const char *body){
     if (!api_jstr(body, "fen", fen, sizeof fen) || !lp_chess_fen_position(fen, strlen(fen), &position)) { api_reply_error(c, 200, "fen: no position", NULL); return; }
     PGconn *pg = api_db(); if (!pg) { db_unavailable(c); return; }
     Book b; if (!book_read(pg, &position, 1, 1, NULL, &b)) { book_free(&b); api_reply_error(c, 500, "tier0", NULL); return; }
-    long games = holds_count(pg, &position, 1, 0);
+    long raw_claims = holds_count(pg, &position, 1, 1);
+    long games = raw_claims > b.self_claims ? (raw_claims - b.self_claims) : 0;
+    long book_lines = holds_count(pg, &position, 1, 0);
     char hex[33]; api_hex_id(&position, hex); lp_buf o = { 0 };
     lp_buf_fmt(&o, "{\"position\":\"%s\",\"openings\":", hex); emit_openings(&o, &b, 0);
-    lp_buf_fmt(&o, ",\"games\":%ld}", games);
+    lp_buf_fmt(&o, ",\"games\":%ld,\"book_lines\":%ld}", games, book_lines);
     book_free(&b); api_reply_buf(c, 200, &o);
 }
 
