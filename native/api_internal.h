@@ -42,6 +42,7 @@ int api_jstr(const char *body, const char *key, char *out, size_t cap);
 int api_jbool(const char *body, const char *key, int dflt);
 int api_jint(const char *body, const char *key, int *out);
 size_t api_parse_str_array(const char *body, const char *key, char **items, size_t max_items);
+char **api_cw_file_names(Reader *rd, const lp_id *files, size_t count);
 char *api_cw_file_name(Reader *rd, const lp_id *file);
 
 static inline void api_reply_buf(int c, int code, lp_buf *b) {
@@ -82,6 +83,10 @@ int api_plain_arg(const char *s);
 void api_on_engine(int c, char **av);
 
 /* Route handlers */
+void on_api(int c, const char *body);
+void on_engine(int c, const char *body);
+void on_describe(int c, const char *body);
+void on_op(int c, const char *body);
 void on_embeddings(int c, const char *body);
 void on_search(int c, const char *body);
 void on_forward(int c, const char *body);

@@ -1,44 +1,56 @@
 #include "api_internal.h"
 
-static const char *SURFACE =
-    "{\"service\":\"Laplace-MCP\","
-    "\"caller\":\"sends content or an ID; this process holds the database connection and AST/constituent index\","
-    "\"endpoints\":["
-    "{\"method\":\"POST\",\"path\":\"/v1/embeddings\",\"body\":\"{\\\"input\\\":\\\"text\\\"} or {\\\"input\\\":[\\\"a\\\",\\\"b\\\"]}\",\"does\":\"names the entity from tier 0 and returns OpenAI-compatible 4D coordinate embedding + Laplace ID/Hilbert/parts\"},"
-    "{\"method\":\"POST\",\"path\":\"/v1/rerank\",\"body\":\"{\\\"query\\\":\\\"text\\\",\\\"documents\\\":[\\\"a\\\",\\\"b\\\"],\\\"top_n\\\":10}\",\"does\":\"deterministic IDF constituent overlap + 4D Frechet trajectory reranker\"},"
-    "{\"method\":\"POST\",\"path\":\"/v1/code_search\",\"body\":\"{\\\"query\\\":\\\"text\\\",\\\"path\\\":\\\"optional\\\",\\\"limit\\\":15}\",\"does\":\"Tree-sitter AST declaration + UAX #29 code search with 4D Frechet trajectory ranking\"},"
-    "{\"method\":\"POST\",\"path\":\"/v1/reindex\",\"body\":\"{\\\"path\\\":\\\"optional\\\"}\",\"does\":\"rebuilds the AST/constituent code index\"},"
-    "{\"method\":\"POST\",\"path\":\"/v1/search\",\"body\":\"{\\\"input\\\":\\\"text\\\"} or {\\\"id\\\":\\\"32 hex\\\"}; \\\"text\\\":true renders laplace_text\",\"does\":\"one ID into laplace_containers and laplace_claims\"},"
-    "{\"method\":\"POST\",\"path\":\"/v1/forward\",\"body\":\"{\\\"input\\\":\\\"prompt\\\"}\",\"does\":\"laplace_forward on the prompt constituents\"},"
-    "{\"method\":\"POST\",\"path\":\"/v1/shape\",\"body\":\"{\\\"input\\\":\\\"text\\\",\\\"other\\\":\\\"text\\\"}\",\"does\":\"laplace_frechet4d on stored constituent coordinates\"},"
-    "{\"method\":\"POST\",\"path\":\"/v1/ingest\",\"body\":\"{\\\"path\\\":\\\"/absolute/path\\\"}\",\"does\":\"laplace ingest: decompose, deduplicate, record, attest\"},"
-    "{\"method\":\"POST\",\"path\":\"/v1/code_where\",\"body\":\"{\\\"query\\\":\\\"name or span\\\",\\\"path\\\":\\\"optional\\\",\\\"defines\\\":true}\",\"does\":\"where a name or span of code stands in the code the database holds, read off the containment above it\"},"
-    "{\"method\":\"POST\",\"path\":\"/v1/file_outline\",\"body\":\"{\\\"path\\\":\\\"end of a pathname\\\"} or {\\\"file\\\":\\\"32 hex\\\"}\",\"does\":\"the typed declaration claims a code recipe said of a file, in order, with lines\"},"
-    "{\"method\":\"POST\",\"path\":\"/v1/code_callers\",\"body\":\"{\\\"query\\\":\\\"declared name\\\",\\\"path\\\":\\\"optional\\\"}\",\"does\":\"the declarations whose code uses a name, with the lines\"},"
-    "{\"method\":\"POST\",\"path\":\"/v1/code_callees\",\"body\":\"{\\\"query\\\":\\\"declared name\\\",\\\"path\\\":\\\"optional\\\"}\",\"does\":\"what a declaration calls that a code recipe declared, and where\"},"
-    "{\"method\":\"POST\",\"path\":\"/v1/sources\",\"does\":\"the witnesses the database holds\"},"
-    "{\"method\":\"POST\",\"path\":\"/v1/library\",\"body\":\"{\\\"after\\\":\\\"optional canonical ID cursor\\\"}\",\"does\":\"stored source and file trunks by the native kind bank, independent of registration\"},"
-    "{\"method\":\"POST\",\"path\":\"/v1/catalog\",\"does\":\"exact qualified table counts and connected database/read-only status\"},"
-    "{\"method\":\"POST\",\"path\":\"/v1/provenance\",\"body\":\"{\\\"id\\\":\\\"32 hex\\\"}\",\"does\":\"bounded containment ancestry with ordered stored vertices, source/file labels, and separate registry metadata\"},"
-    "{\"method\":\"POST\",\"path\":\"/v1/ingest_status\",\"body\":\"{\\\"source\\\":\\\"optional\\\"}\",\"does\":\"each witness with its parts and readings, the database's busy sessions, the ingest logs\"},"
-    "{\"method\":\"POST\",\"path\":\"/v1/recipe_plan\",\"body\":\"{\\\"input\\\":\\\"optional source or path\\\"}\",\"does\":\"laplace ingest --plan\"},"
-    "{\"method\":\"POST\",\"path\":\"/v1/recipe_catalog\",\"body\":\"{}\",\"does\":\"all available sources, aliases, content locations, decomposers and prerequisites; no database or corpus required\"},"
-    "{\"method\":\"POST\",\"path\":\"/v1/hop\",\"body\":\"{\\\"input\\\":\\\"text\\\"}\",\"does\":\"laplace hop\"},"
-    "{\"method\":\"POST\",\"path\":\"/v1/text\",\"body\":\"{\\\"input\\\":\\\"32 hex\\\"}\",\"does\":\"laplace text\"},"
-    "{\"method\":\"POST\",\"path\":\"/v1/translate\",\"body\":\"{\\\"input\\\":\\\"word\\\",\\\"from\\\":\\\"en\\\",\\\"to\\\":\\\"fr\\\"}\",\"does\":\"laplace translate\"},"
-    "{\"method\":\"POST\",\"path\":\"/v1/pull\",\"body\":\"{\\\"input\\\":\\\"text\\\"}\",\"does\":\"laplace pull\"},"
-    "{\"method\":\"POST\",\"path\":\"/v1/turn\",\"body\":\"{\\\"input\\\":\\\"prompt\\\",\\\"session\\\":\\\"optional\\\",\\\"user\\\":\\\"optional\\\",\\\"read\\\":true}\",\"does\":\"laplace turn: 11-stage stateful forward program (RESOLVE..WITNESS)\"},"
-    "{\"method\":\"POST\",\"path\":\"/v1/degrees\",\"body\":\"{\\\"input\\\":\\\"text\\\",\\\"other\\\":\\\"text\\\"}\",\"does\":\"laplace degrees\"},"
-    "{\"method\":\"GET\",\"path\":\"/v1/surface\"},"
-    "{\"method\":\"GET\",\"path\":\"/v1/schema\",\"does\":\"native view descriptors, mask banks, occurrence roles and operation input schemas\"},"
-    "{\"method\":\"GET\",\"path\":\"/health\",\"does\":\"liveness: the process answers; no token, no database read\"},"
-    "{\"method\":\"GET\",\"path\":\"/health/ready\",\"does\":\"readiness: the database answers a trivial query and holds the laplace extension; 503 with the reason when it does not\"},"
-    "{\"method\":\"POST\",\"path\":\"/mcp\",\"body\":\"JSON-RPC 2.0 MCP or op: embeddings|rerank|code_search|reindex|code_where|code_callers|code_callees|sources|ingest_status|file_outline|recipe_plan|recipe_catalog|search|forward|shape|frechet|ingest|hop|text|translate|degrees|pull|turn|surface\"}"
-    "],"
-    "\"database_functions\":[\"laplace_containers\",\"laplace_claims\",\"laplace_claims_each\",\"laplace_text\",\"laplace_fills\",\"laplace_forward\",\"laplace_frechet4d\",\"laplace_dtw4d\",\"laplace_edr4d\",\"laplace_distance4d\",\"laplace_couple\",\"laplace_follows\",\"laplace_paths\",\"laplace_attested\",\"laplace_compose\",\"laplace_parts\"],"
-    "\"engine_commands\":[\"tier0\",\"flags\",\"highway\",\"deploy\",\"sources\",\"ingest\",\"forget\",\"sweep\",\"index\",\"structure\",\"tree\",\"text\",\"pull\",\"turn\",\"hop\",\"translate\",\"degrees\",\"fills\",\"status\",\"bench\",\"model\"]}";
+static void on_schema_tool(int c, const char *body);
 
 static const lp_mcp_tool LPM_TOOLS[] = {
+    { "api",
+      "Discover callable read-only Laplace PostgreSQL operations on this database, including their exact signatures, types and output columns. Filter by substring, e.g. holders, code, paths, attested, web, matchup, testimony, lexical, walk, standings or trajectory.",
+      "{\"type\":\"object\",\"properties\":{\"filter\":{\"type\":\"string\"}},\"required\":[],\"additionalProperties\":false}",
+      on_api },
+    { "op",
+      "Run one installed read operation from api on the request snapshot. Give the exact signature and every input in order. Supply arrays as JSON arrays, blake3 as 32 hex digits, bytea as \\\\x followed by hex. Geometry is returned as hex EWKB. An optional max_rows bounds the response with an explicit truncation flag.",
+      "{\"type\":\"object\",\"properties\":{\"signature\":{\"type\":\"string\"},\"args\":{\"type\":\"array\"},\"max_rows\":{\"type\":\"integer\",\"minimum\":1}},\"required\":[\"signature\",\"args\"],\"additionalProperties\":false}",
+      on_op },
+    { "schema",
+      "Inspect the mapped highway, bank identifiers, mask slots, vertex roles and operation schemas.",
+      "{\"type\":\"object\",\"properties\":{},\"required\":[],\"additionalProperties\":false}",
+      on_schema_tool },
+    { "describe",
+      "Inspect the configured Engine CLI catalog, parameter types and effects. The engine tool accepts only the operations marked callable. Other operations may have dedicated MCP tools.",
+      "{\"type\":\"object\",\"properties\":{},\"required\":[],\"additionalProperties\":false}",
+      on_describe },
+    { "engine",
+      "Invoke a read operation from describe. Use named options in the options object and all positional text values in order in the operands array. Examples include held, status, fills, hop, translate, degrees and firmware. File paths, connection settings and write flags stay with the server.",
+      "{\"type\":\"object\",\"properties\":{\"operation\":{\"type\":\"string\"},\"options\":{\"type\":\"object\"},\"operands\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"operation\"],\"additionalProperties\":false}",
+      on_engine },
+    { "chess_position",
+      "Inspect a chess position and its recorded continuations.",
+      "{\"type\":\"object\",\"properties\":{\"fen\":{\"type\":\"string\"}},\"required\":[\"fen\"],\"additionalProperties\":false}",
+      on_chess_position },
+    { "chess_game_openings",
+      "Resolve the deepest matching opening along a played trajectory. Supply PGN, a stored line ID, or an array of PGNs.",
+      "{\"type\":\"object\",\"properties\":{\"pgn\":{\"type\":\"string\"},\"line\":{\"type\":\"string\"},\"pgns\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"maxItems\":512}},\"required\":[],\"additionalProperties\":false,\"oneOf\":[{\"required\":[\"pgn\"]},{\"required\":[\"line\"]},{\"required\":[\"pgns\"]}]}",
+      on_chess_game_openings },
+    { "chess_tablebase",
+      "Probe the installed chess endgame tablebase by FEN.",
+      "{\"type\":\"object\",\"properties\":{\"fen\":{\"type\":\"string\"}},\"required\":[\"fen\"],\"additionalProperties\":false}",
+      on_chess_tablebase },
+    { "chess_players",
+      "Browse players in stored chess records.",
+      "{\"type\":\"object\",\"properties\":{\"search\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"},\"offset\":{\"type\":\"integer\"}},\"required\":[],\"additionalProperties\":false}",
+      on_chess_players },
+    { "chess_player",
+      "Read a player's game history and opponents by recorded name.",
+      "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"},\"offset\":{\"type\":\"integer\"},\"opponents\":{\"type\":\"integer\"}},\"required\":[\"name\"],\"additionalProperties\":false}",
+      on_chess_player },
+    { "chess_games",
+      "Browse the recorded games under one source witness.",
+      "{\"type\":\"object\",\"properties\":{\"witness\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"},\"offset\":{\"type\":\"integer\"}},\"required\":[\"witness\"],\"additionalProperties\":false}",
+      on_chess_games },
+    { "chess_game",
+      "Inspect a game by its stored record ID.",
+      "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}},\"required\":[\"id\"],\"additionalProperties\":false}",
+      on_chess_game },
     { "library",
       "Browse stored source and file trunks using their physicality kind role, independently of witness registration. Canonical-ID cursor pagination.",
       "{\"type\":\"object\",\"properties\":{\"after\":{\"type\":\"string\"}},\"required\":[]}",
@@ -53,7 +65,7 @@ static const lp_mcp_tool LPM_TOOLS[] = {
       on_provenance },
     { "code_search",
       "Search the code and documentation an ingested source holds (default the Laplace Workspace witness, the workspace-code ingest), over the database alone: the query's terms (its UAX #29 word segments and its runs of segments with no space between them, such as identifiers) are walked up the container index to the source's files, each file scored by the inverse document frequency of the terms it holds, and its answer is the lowest node of its content that holds them (their common ancestor). Returns files, line ranges (line0..line1) of that node in the file's recorded text, its entity ID and Hilbert index, shared term count, score (rerank, normalized to the query; bm25, raw) and snippet, and each term's file frequency. path: a substring the file path must contain. source: a witness name.",
-      "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"path\":{\"type\":\"string\",\"description\":\"a substring the file path must contain\"},\"source\":{\"type\":\"string\",\"description\":\"the witness whose files are searched (default LAPLACE_CODE_SOURCE, else Laplace Workspace)\"},\"limit\":{\"type\":\"integer\"},\"bridge\":{\"type\":\"boolean\",\"description\":\"add to the query the words the database's wordnets reach from its words (laplace translate)\"},\"scope\":{\"type\":\"string\",\"enum\":[\"all\",\"code\",\"docs\"]},\"explain\":{\"type\":\"boolean\",\"description\":\"every candidate, not only the first limit\"}},\"required\":[\"query\"]}",
+      "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"path\":{\"type\":\"string\",\"description\":\"a substring the file path must contain\"},\"source\":{\"type\":\"string\",\"description\":\"the witness whose files are searched (default LAPLACE_CODE_SOURCE, else Laplace Workspace)\"},\"limit\":{\"type\":\"integer\"},\"bridge\":{\"type\":\"boolean\",\"description\":\"add to the query the words the database's wordnets reach from its words (laplace translate)\"},\"scope\":{\"type\":\"string\",\"enum\":[\"all\",\"code\",\"docs\",\"data\"]},\"match\":{\"type\":\"string\",\"enum\":[\"any\",\"all\"],\"description\":\"all requires every query term in the same recorded file. Check incomplete for hub or traversal exclusions.\"},\"explain\":{\"type\":\"boolean\",\"description\":\"every candidate, not only the first limit\"}},\"required\":[\"query\"]}",
       on_code_search },
     { "code_where",
       "Where a name or any exact span of code (query) stands in the code the Laplace database holds (an ingested source such as workspace-code), read off the containment above it, nothing from a working tree. Each file that holds it, by the pathname its record gives: defines, the declaration kinds its recipe said of the name there (function_definition, class_declaration...), files that define it first; occurrences, how many places in its syntax tree hold it; at, up to occurrences (default 3) of them: the line, the innermost enclosing node of at least context bytes (default 120), and the enclosing declaration's first line with its span line0..line1. defines true: only files that define it. path: a substring the file path must contain.",
@@ -136,8 +148,8 @@ static const lp_mcp_tool LPM_TOOLS[] = {
       "{\"type\":\"object\",\"properties\":{\"input\":{\"type\":\"string\"}},\"required\":[\"input\"]}",
       on_pull },
     { "turn",
-      "laplace turn: the 11-stage stateful forward program (RESOLVE -> COUPLE -> ORIENT -> ROUTE -> SCAN -> COMPOSE -> PROPOSE -> STEER -> SELECT -> REALIZE -> WITNESS). Defaults to read=true when session is omitted.",
-      "{\"type\":\"object\",\"properties\":{\"input\":{\"type\":\"string\"},\"session\":{\"type\":\"string\"},\"user\":{\"type\":\"string\"},\"read\":{\"type\":\"boolean\"}},\"required\":[\"input\"]}",
+      "laplace turn: the 11-stage stateful forward program (RESOLVE -> COUPLE -> ORIENT -> ROUTE -> SCAN -> COMPOSE -> PROPOSE -> STEER -> SELECT -> REALIZE -> WITNESS). Defaults to read=true when session is omitted. Set receipt=true for structured forward events and work counters.",
+      "{\"type\":\"object\",\"properties\":{\"input\":{\"type\":\"string\"},\"session\":{\"type\":\"string\"},\"user\":{\"type\":\"string\"},\"read\":{\"type\":\"boolean\"},\"seed\":{\"type\":\"integer\",\"minimum\":0},\"receipt\":{\"type\":\"boolean\"}},\"required\":[\"input\"]}",
       on_turn },
 };
 
@@ -233,43 +245,40 @@ const lp_http_shell *api_lpm_shell(void) {
     return &LPM_SHELL;
 }
 
-typedef struct { const char *route; void (*handler)(int c, const char *body); } HttpRoute;
-static const HttpRoute HTTP_POST_ROUTES[] = {
-    { "/v1/embeddings",          on_embeddings },
-    { "/embeddings",             on_embeddings },
-    { "/v1/rerank",              on_rerank },
-    { "/rerank",                 on_rerank },
-    { "/v1/code_search",         on_code_search },
-    { "/v1/reindex",             on_reindex },
-    { "/v1/code_where",          on_code_where },
-    { "/v1/sources",             on_sources },
-    { "/v1/catalog",             on_catalog },
-    { "/v1/library",             on_library },
-    { "/v1/provenance",          on_provenance },
-    { "/v1/file_outline",        on_file_outline },
-    { "/v1/code_callers",        on_code_callers },
-    { "/v1/code_callees",        on_code_callees },
-    { "/v1/ingest_status",       on_ingest_status },
-    { "/v1/recipe_plan",         on_recipe_plan },
-    { "/v1/recipe_catalog",      on_recipe_catalog },
-    { "/v1/search",              on_search },
-    { "/v1/forward",             on_forward },
-    { "/v1/shape",               on_shape },
-    { "/v1/ingest",              on_ingest },
-    { "/v1/hop",                 on_hop },
-    { "/v1/text",                on_text },
-    { "/v1/translate",           on_translate },
-    { "/v1/degrees",             on_degrees },
-    { "/v1/pull",                on_pull },
-    { "/v1/turn",                on_turn },
-    { "/v1/chess_position",      on_chess_position },
-    { "/v1/chess_game_openings", on_chess_game_openings },
-    { "/v1/chess_tablebase",     on_chess_tablebase },
-    { "/v1/chess_players",       on_chess_players },
-    { "/v1/chess_player",        on_chess_player },
-    { "/v1/chess_games",         on_chess_games },
-    { "/v1/chess_game",          on_chess_game },
-};
+static void on_schema_tool(int c, const char *body) {
+    (void)body;
+    on_schema(c);
+}
+
+static void on_surface(int c) {
+    lp_buf out = {0};
+    lp_buf_cstr(&out, "{\"service\":\"Laplace-MCP\",\"endpoints\":[");
+    for (size_t i = 0; i < LPM_SHELL.ntools; ++i) {
+        const lp_mcp_tool *t = &LPM_TOOLS[i];
+        lp_buf_fmt(&out, "%s{\"method\":\"POST\",\"path\":\"/v1/%s\",\"does\":", i ? "," : "", t->name);
+        lp_json_cstr(&out, t->description);
+        lp_buf_cstr(&out, ",\"body\":");
+        lp_json_cstr(&out, t->input_schema_json);
+        lp_buf_byte(&out, '}');
+    }
+    lp_buf_cstr(&out, ",{\"method\":\"GET\",\"path\":\"/health\"},"
+               "{\"method\":\"GET\",\"path\":\"/health/ready\"},"
+               "{\"method\":\"GET\",\"path\":\"/v1/schema\"},"
+               "{\"method\":\"GET\",\"path\":\"/v1/surface\"},"
+               "{\"method\":\"POST\",\"path\":\"/mcp\"}],"
+               "\"database_catalog\":\"/v1/api\",\"engine_catalog\":\"/v1/describe\"}");
+    api_reply_buf(c, 200, &out);
+}
+
+static int dispatch_tool(int c, const char *name, const char *body) {
+    for (size_t i = 0; i < LPM_SHELL.ntools; ++i) {
+        if (!strcmp(name, LPM_TOOLS[i].name)) {
+            LPM_TOOLS[i].handler(c, body);
+            return 1;
+        }
+    }
+    return 0;
+}
 
 void api_dispatch(int c, const char *method, const char *path, const char *body) {
     if (!strcmp(path, "/mcp") && strstr(body, "\"jsonrpc\"")) {
@@ -282,32 +291,23 @@ void api_dispatch(int c, const char *method, const char *path, const char *body)
             api_http(c, 400, "{\"error\":\"op\"}");
             return;
         }
-        if (!strcmp(op, "surface")) { api_http(c, 200, SURFACE); return; }
+        if (!strcmp(op, "surface")) { on_surface(c); return; }
         const char *mapped = !strcmp(op, "embed") ? "embeddings" : !strcmp(op, "frechet") ? "shape" : op;
-        for (size_t i = 0; i < LPM_SHELL.ntools; i++) {
-            if (!strcmp(LPM_TOOLS[i].name, mapped)) {
-                LPM_TOOLS[i].handler(c, body);
-                return;
-            }
-        }
+        if (dispatch_tool(c, mapped, body)) return;
         api_http(c, 400, "{\"error\":\"op\"}");
         return;
     }
     if (!strcmp(method, "GET")) {
         if (!strcmp(path, "/health")) { api_http(c, 200, "{\"ok\":true}"); return; }
         if (!strcmp(path, "/health/ready")) { on_ready(c); return; }
-        if (!strcmp(path, "/v1/surface")) { api_http(c, 200, SURFACE); return; }
+        if (!strcmp(path, "/v1/surface")) { on_surface(c); return; }
         if (!strcmp(path, "/v1/schema")) { on_schema(c); return; }
         api_http(c, 404, "{\"error\":\"not found\"}");
         return;
     }
     if (!strcmp(method, "POST")) {
-        for (size_t i = 0; i < sizeof HTTP_POST_ROUTES / sizeof HTTP_POST_ROUTES[0]; i++) {
-            if (!strcmp(path, HTTP_POST_ROUTES[i].route)) {
-                HTTP_POST_ROUTES[i].handler(c, body);
-                return;
-            }
-        }
+        if (!strncmp(path, "/v1/", 4) && dispatch_tool(c, path + 4, body)) return;
+        if ((!strcmp(path, "/embeddings") || !strcmp(path, "/rerank")) && dispatch_tool(c, path + 1, body)) return;
     }
     api_http(c, 404, "{\"error\":\"not found\"}");
 }

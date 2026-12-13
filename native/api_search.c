@@ -14,31 +14,27 @@
  * common ancestor), else the lowest that holds the most of them; its lines are where its recorded text stands in the
  * file's recorded text. */
 
-static int is_prose_or_data_path(const char *path) {
-    if (!path) return 0;
-    if (strstr(path, "/Laplace-Wiki/") || strstr(path, "\\Laplace-Wiki\\") ||
-        strstr(path, "/docs/") || strstr(path, "\\docs\\")) return 1;
-    /* a compressed file is what it holds: its extension is the one before .gz, as the Engine selects its recipe */
-    char base[1024]; snprintf(base, sizeof base, "%s", path);
-    size_t bl = strlen(base); if (bl > 3 && !strcasecmp(base + bl - 3, ".gz")) base[bl - 3] = 0;
-    const char *dot = strrchr(base, '.'), *slash = strrchr(base, '/');
-    if (!dot || (slash && dot < slash)) return 0;
-    static const char *const EXT[] = { ".md", ".txt", ".rst", ".adoc", ".json", ".tsv", ".csv", ".lmf", ".ttl", ".yml",
-                                       ".yaml", ".recipe", ".format", ".env", ".in", ".cmake", ".control" };
-    for (size_t i = 0; i < sizeof EXT / sizeof *EXT; i++) if (!strcasecmp(dot, EXT[i])) return 1;
-    return 0;
-}
-
-static int is_test_path(const char *path) {
-    if (!path) return 0;
-    return strstr(path, "/tests/") != NULL || strstr(path, "/test/") != NULL ||
-           strstr(path, ".Tests/") != NULL || strstr(path, "Tests.cs") != NULL ||
-           strstr(path, "Test.cs") != NULL;
+/* Scope is a file-format filter, independent of which repository holds it.
+ * A directory of documentation can contain actual code and generated data. */
+static const char *file_scope(const char *path) {
+    static const char *const prose[] = {".md", ".markdown", ".txt", ".rst", ".adoc", ".org", ".tex", ".html", ".htm"};
+    static const char *const data[] = {".json", ".jsonl", ".tsv", ".csv", ".lmf", ".ttl", ".yml", ".yaml", ".xml", ".pgn"};
+    size_t n = strlen(path);
+    if (n > 3 && !strcasecmp(path+n-3, ".gz")) n -= 3;
+    for (size_t i = 0; i < sizeof prose / sizeof *prose; ++i) {
+        size_t m = strlen(prose[i]);
+        if (n >= m && !strncasecmp(path+n-m, prose[i], m)) return "docs";
+    }
+    for (size_t i = 0; i < sizeof data / sizeof *data; ++i) {
+        size_t m = strlen(data[i]);
+        if (n >= m && !strncasecmp(path+n-m, data[i], m)) return "data";
+    }
+    return "code";
 }
 
 /* ---- the terms of a text: its word segments that hold a letter or digit, and its runs of segments with no space
  * between them, each once, at most 64, in the order they first stand. */
-typedef struct { lp_id id[64]; char text[64][128]; int n; } Terms;
+typedef struct { lp_id id[64]; char text[64][128]; int n, overflow; } Terms;
 typedef struct { size_t at, len; } Seg;
 typedef lp_vec(Seg) Segs;
 static void seg_put(void *sink, size_t offset, size_t length, const lp_ref *value) {
@@ -57,10 +53,11 @@ static int seg_space(const char *s, const Seg *g) {
     return 1;
 }
 static void term_add(Terms *t, const char *s, size_t at, size_t len) {
-    if (t->n >= 64 || !len) return;
+    if (!len) return;
     lp_id id;
     if (!lp_text_id(TX, s + at, len, &id)) return;
     for (int i = 0; i < t->n; i++) if (!memcmp(t->id[i].b, id.b, 16)) return;
+    if (t->n >= 64) { t->overflow = 1; return; }
     t->id[t->n] = id;
     size_t l = len < sizeof t->text[0] - 1 ? len : sizeof t->text[0] - 1;
     memcpy(t->text[t->n], s + at, l);
@@ -160,7 +157,7 @@ static void query_terms(PGconn *pg, const char *s, Terms *t, size_t *qnodes, siz
     lp_vec(lp_id) open = { 0 };
     lp_idmap *seen = lp_idmap_new();
     lp_push(&open, root.id);
-    for (size_t at = 0; at < open.n && t->n < 64; at++) {
+    for (size_t at = 0; at < open.n; at++) {
         lp_id id = open.v[at];
         bool fresh;
         lp_idmap_put(seen, &id, &fresh);
@@ -175,16 +172,17 @@ static void query_terms(PGconn *pg, const char *s, Terms *t, size_t *qnodes, siz
         for (uint32_t k = 0; k < x->n; k++) lp_push(&open, d.kid.v[x->first + k]);
     }
     /* the runs held: each a term, and the words within it its own no more */
-    for (int i = 0; i < runs.n && t->n < 64; i++) {
+    for (int i = 0; i < runs.n; i++) {
         if (!held[d.node.n + (size_t)i]) continue;
         int words = 0;
         for (int w = 0; w < t->n; w++) if (strstr(runs.text[i], t->text[w])) words++;
         if (!words) continue;                                                 /* a run of no term held: nothing it shares */
-        Terms kept = { 0 };
+        Terms kept = { .overflow = t->overflow };
         for (int w = 0; w < t->n; w++) if (!strstr(runs.text[i], t->text[w]) || !strcmp(runs.text[i], t->text[w])) { kept.id[kept.n] = t->id[w]; memcpy(kept.text[kept.n], t->text[w], sizeof t->text[w]); kept.n++; }
         *t = kept;
         term_add(t, runs.text[i], 0, strlen(runs.text[i]));
     }
+    t->overflow |= runs.overflow;
     lp_idmap_free(seen);
     lp_vec_free(&open);
     free(held);
@@ -249,7 +247,9 @@ static lp_idmap *code_scope(PGconn *pg, Reader *rd, const char *name, int *witne
     lp_vec_free(&records);
     lp_vec_free(&rows);
     /* down the spine to the files: a node whose first vertex is the OS's record is a file */
-    for (int depth = 0; depth < 16 && lp_idmap_count(front); depth++) {
+    lp_idmap *visited = lp_idmap_new();
+    while (lp_idmap_count(front)) {
+        for (size_t i = 0; i < lp_idmap_count(front); ++i) lp_idmap_put(visited, lp_idmap_key(front, i), NULL);
         Hold *p = paths_of(pg, lp_idmap_keys(front), (int)lp_idmap_count(front), &nh);
         lp_idmap *next = lp_idmap_new();
         for (int j = 0; j < nh; j++) {
@@ -258,13 +258,14 @@ static lp_idmap *code_scope(PGconn *pg, Reader *rd, const char *name, int *witne
             lp_vec_reserve(&vx, nv);
             lp_path_vertices(p[j].path, (size_t)p[j].path_len, vx.v, nv);
             if (vx.v[0].said == LP_SAID_METADATA) { lp_idmap_put(files, &p[j].entity, NULL); continue; }
-            for (size_t k = 0; k < nv; k++) if (lp_idmap_find(files, &vx.v[k].id) < 0) lp_idmap_put(next, &vx.v[k].id, NULL);
+            for (size_t k = 0; k < nv; k++) if (vx.v[k].said != LP_SAID_METADATA && lp_idmap_find(visited, &vx.v[k].id) < 0) lp_idmap_put(next, &vx.v[k].id, NULL);
         }
         holds_free(p, nh);
         lp_idmap_free(front);
         front = next;
     }
     lp_idmap_free(front);
+    lp_idmap_free(visited);
     lp_vec_free(&vx);
     if (!matched) { lp_idmap_free(files); files = NULL; }
     lp_idmap_free(SCOPE);
@@ -406,7 +407,8 @@ static char *bridge_query(const char *query, lp_buf *info, double *ms, const cha
 /* ---- one hit: a file, its score, and the unit of its content that answers */
 typedef struct {
     lp_id file, unit;
-    double score, prior, seed;
+    double score;
+    const HeldFile *held;
     uint64_t keys;
     int shared;
     char *path, *snippet;
@@ -415,7 +417,7 @@ typedef struct {
 } CodeHit;
 static int hit_cmp(const void *a, const void *b) {
     const CodeHit *x = a, *y = b;
-    double sx = x->score * x->prior, sy = y->score * y->prior;
+    double sx = x->score, sy = y->score;
     if (sx != sy) return sx < sy ? 1 : -1;
     if (x->shared != y->shared) return y->shared - x->shared;
     return memcmp(x->file.b, y->file.b, 16);
@@ -435,18 +437,27 @@ void on_code_search(int c, const char *body) {
     }
     if (!query[0]) { api_http(c, 400, "{\"error\":\"empty query\"}"); return; }
     int limit = 15;
-    api_jint(body, "limit", &limit);
-    api_jint(body, "top_k", &limit);
-    if (limit < 1) limit = 1;
-    if (limit > 64) limit = 64;
+    if ((api_jvalue(body, "limit") && api_jvalue(body, "top_k")) ||
+        (api_jvalue(body, "limit") && !api_jint(body, "limit", &limit)) ||
+        (api_jvalue(body, "top_k") && !api_jint(body, "top_k", &limit)) || limit < 1) {
+        api_reply_error(c, 400, "supply one positive result limit", NULL);
+        return;
+    }
+    char match[8] = "any";
+    if (api_jvalue(body, "match") && (!api_jstr(body, "match", match, sizeof match) ||
+        (strcmp(match, "any") && strcmp(match, "all")))) {
+        api_reply_error(c, 400, "match must be any or all", NULL);
+        return;
+    }
+    int intersect = !strcmp(match, "all");
     api_jstr(body, "path", under, sizeof under);
     const char *es = getenv("LAPLACE_CODE_SOURCE");
     if (!api_jstr(body, "source", source, sizeof source) || !source[0])
         snprintf(source, sizeof source, "%s", es && *es ? es : "Laplace Workspace");
     char scope_s[8] = "all";
     if (api_jstr(body, "scope", scope_s, sizeof scope_s) && scope_s[0]) {
-        if (strcmp(scope_s, "all") && strcmp(scope_s, "code") && strcmp(scope_s, "docs")) {
-            api_http(c, 400, "{\"error\":\"scope is all, code or docs\"}");
+        if (strcmp(scope_s, "all") && strcmp(scope_s, "code") && strcmp(scope_s, "docs") && strcmp(scope_s, "data")) {
+            api_http(c, 400, "{\"error\":\"scope is all, code, docs or data\"}");
             return;
         }
     } else snprintf(scope_s, sizeof scope_s, "all");
@@ -468,6 +479,7 @@ void on_code_search(int c, const char *body) {
     size_t qnodes = 0, qheld = 0;
     query_terms(pg, bridged ? bridged : query, &terms, &qnodes, &qheld);
     free(bridged);
+    if (terms.overflow) { lp_buf_free(&binfo); api_reply_error(c, 400, "query exceeds the 64-key held_files bitset", NULL); return; }
     if (!terms.n) { lp_buf_free(&binfo); api_http(c, 400, "{\"error\":\"the query holds no word\"}"); return; }
 
     Reader *rd = reader_new(pg);
@@ -491,88 +503,67 @@ void on_code_search(int c, const char *body) {
         return;
     }
 
-    /* how common each term is: the paths that hold it directly, read from the container index at once; a term with
-     * more than LAPLACE_CODE_HUB of a kind is a hub */
-    uint64_t t_terms = os_monotonic_ns();
-    double holders[64] = { 0 }, idf[64] = { 0 }, total = 0;
-    uint64_t hubs = 0;
-    {
-        int *hub = calloc((size_t)terms.n * 2, sizeof *hub), nh = 0;
-        Hold *h = holds_capped(pg, terms.id, terms.n, (int)cap, 0, 3, hub, &nh);
-        for (int j = 0; j < nh; j++) if (h[j].src >= 0 && h[j].src < terms.n) holders[h[j].src]++;
-        holds_free(h, nh);
-        for (int b = 0; b < terms.n; b++) if (hub[2 * b] || hub[2 * b + 1]) { hubs |= 1ull << b; holders[b] = (double)cap + 1; }
-        free(hub);
-    }
-    /* a term's weight: its inverse frequency among 64 times the hub cap of paths. Hubs are not walked. */
-    double universe = 64.0 * ((double)cap + 1);
-    for (int b = 0; b < terms.n; b++) if (holders[b] > 0 && !(hubs >> b & 1)) { idf[b] = term_idf(holders[b], universe); total += idf[b]; }
-
-    /* every term that is held and no hub, walked up the container index to the source's files in one call inside
-     * PostgreSQL (held_in), each file with its unit, the unit's length and each term's occurrences below it */
-    lp_id walked[64];
-    int walked_term[64], nwalked = 0;
-    for (int b = 0; b < terms.n; b++)
-        if (holders[b] > 0 && !(hubs >> b & 1)) { walked[nwalked] = terms.id[b]; walked_term[nwalked++] = b; }
-    uint64_t t_walk = os_monotonic_ns();
-    uint64_t walk_hubs = 0;
+    /* The registered file set is the document population. Read membership and
+     * occurrence counts in one GIN walk, including its incompleteness flags. */
+    uint64_t t_walk = os_monotonic_ns(), hubs = 0;
     int levels = 0, cut = 0;
     size_t nfound = 0;
-    HeldFile *found = nwalked ? held_in(pg, witnesses == 1 ? &SCOPE_TRUNK : NULL, walked, nwalked, -1,
-                                        most, &walk_hubs, &levels, &cut, &nfound) : NULL;
-
-    /* each file scores its unit by BM25 (k1 1.2, b 0.75) over the terms' occurrences; the unit's size is its tier (a
-     * whole file's path is only its record and its content), against the mean of the units' */
+    HeldFile *found = held_in(pg, witnesses == 1 ? &SCOPE_TRUNK : NULL, terms.id, terms.n, cap,
+                              most, &hubs, &levels, &cut, &nfound);
     uint64_t t_rank = os_monotonic_ns();
-    double mean = 0;
-    size_t counted = 0;
-    for (size_t i = 0; i < nfound; i++) if (!scope || lp_idmap_find(scope, &found[i].file) >= 0) { mean += (double)found[i].tier; counted++; }
-    mean = counted && mean > 0 ? mean / (double)counted : 1;
-    lp_vec(CodeHit) hits = { 0 };
-    for (size_t i = 0; i < nfound; i++) {
-        const HeldFile *f = &found[i];
-        if (!f->keys || (scope && lp_idmap_find(scope, &f->file) < 0)) continue;
-        CodeHit h = { .file = f->file, .unit = f->unit, .prior = 1.0 };
-        double norm = 1.2 * (0.25 + 0.75 * (double)f->tier / mean);
-        for (int w = 0; w < nwalked && w < 64; w++) {
-            if (!(f->keys >> w & 1)) continue;
-            double tf = f->count[w] ? (double)f->count[w] : 1;
-            h.score += idf[walked_term[w]] * tf * 2.2 / (tf + norm);
-            h.keys |= 1ull << walked_term[w];
-        }
-        h.shared = popcount64(h.keys);
-        lp_push(&hits, h);
+    double holders[64] = {0}, idf[64] = {0}, total = 0;
+    size_t population = lp_idmap_count(scope);
+    lp_vec(lp_id) files = {0};
+    for (size_t i = 0; i < nfound; ++i) {
+        const HeldFile *f = found + i;
+        if (!f->keys || lp_idmap_find(scope, &f->file) < 0) continue;
+        for (int b = 0; b < terms.n; ++b) if ((f->keys >> b) & 1) holders[b]++;
+        if (!intersect || popcount64(f->keys) == terms.n) lp_push(&files, f->file);
     }
-    size_t reached = hits.n;
-    qsort(hits.v, hits.n, sizeof *hits.v, hit_cmp);
+    for (int b = 0; b < terms.n; ++b) {
+        if (holders[b] > 0) {
+            idf[b] = term_idf(holders[b], (double)population);
+            total += idf[b];
+        }
+    }
 
-    /* the leading files' paths: the scope and path filters and, over all scopes, prose and tests weigh less */
-    size_t want = (size_t)limit * 3;
-    if (want < 32) want = 32;
-    if (want > hits.n) want = hits.n;
-    lp_vec(lp_id) lead = { 0 };
-    for (size_t i = 0; i < want; i++) lp_push(&lead, hits.v[i].file);
-    reader_prefetch(rd, lead.v, lead.n, 1024);
-    lp_vec_free(&lead);
-    size_t kept = 0;
-    for (size_t i = 0; i < want; i++) {
-        CodeHit h = hits.v[i];
-        h.path = api_cw_file_name(rd, &h.file);
-        int doc = is_prose_or_data_path(h.path);
-        if ((under[0] && !strstr(h.path, under)) || (!strcmp(scope_s, "code") && doc) || (!strcmp(scope_s, "docs") && !doc)) {
-            free(h.path);
+    /* Resolve path and modality before ranking. A response size must not
+     * change the eligible population, normalization, or candidate order. */
+    size_t reached = files.n;
+    char **paths = api_cw_file_names(rd, files.v, files.n);
+    size_t path_index = 0;
+    lp_vec_free(&files);
+    lp_vec(CodeHit) hits = {0};
+    double mean = 0;
+    for (size_t i = 0; i < nfound; ++i) {
+        const HeldFile *f = found + i;
+        if (!f->keys || lp_idmap_find(scope, &f->file) < 0) continue;
+        int shared = popcount64(f->keys);
+        if (intersect && shared != terms.n) continue;
+        char *path = paths[path_index++];
+        if ((under[0] && !strstr(path, under)) || (strcmp(scope_s, "all") && strcmp(scope_s, file_scope(path)))) {
+            free(path);
             continue;
         }
-        if (!strcmp(scope_s, "all")) {
-            const char *dot = strrchr(h.path, '.');
-            if (doc) h.prior = 0.35;
-            else if (is_test_path(h.path)) h.prior = 0.25;
-            else if (dot && (!strcasecmp(dot, ".h") || !strcasecmp(dot, ".hpp"))) h.prior = 0.85;
-        }
-        hits.v[kept++] = h;
+        CodeHit h = { .file = f->file, .unit = f->unit, .path = path, .held = f, .keys = f->keys, .shared = shared };
+        mean += (double)f->length;
+        lp_push(&hits, h);
     }
-    hits.n = kept;
-    qsort(hits.v, hits.n, sizeof *hits.v, hit_cmp);
+    free(paths);
+    if (hits.n) mean /= (double)hits.n;
+    /* BM25 on the recorded unit length and its measured term counts.
+     * Structural altitude is not a document length. */
+    const double k1 = 1.2, b_length = 0.75;
+    for (size_t i = 0; i < hits.n; ++i) {
+        CodeHit *h = hits.v + i;
+        double relative = mean > 0 ? (double)h->held->length / mean : 1;
+        double norm = k1 * (1 - b_length + b_length * relative);
+        for (int b = 0; b < terms.n; ++b) {
+            double tf = (double)h->held->count[b];
+            if ((h->keys >> b) & 1) h->score += idf[b] * tf * (1 + k1) / (tf + norm);
+        }
+    }
+    if (hits.n) qsort(hits.v, hits.n, sizeof *hits.v, hit_cmp);
     int explain = api_jbool(body, "explain", 0);
     size_t shown = explain ? hits.n : hits.n < (size_t)limit ? hits.n : (size_t)limit;
 
@@ -632,13 +623,12 @@ void on_code_search(int c, const char *body) {
     lp_json_str(&out, source, strlen(source));
     lp_buf_fmt(&out, ",\"query\":{\"nodes\":%zu,\"held\":%zu},\"witnesses\":%d,\"levels\":%d,\"cut\":%s,"
             "\"phases_ms\":{\"scope\":%.1f,\"terms\":%.1f,\"walk\":%.1f,\"rank\":%.1f,\"text\":%.1f},\"terms\":[",
-            qnodes, qheld, witnesses, levels, cut ? "true" : "false", (double)(t_terms - t_scope) / 1e6,
-            (double)(t_walk - t_terms) / 1e6, (double)(t_rank - t_walk) / 1e6, (double)(t_units - t_rank) / 1e6,
+            qnodes, qheld, witnesses, levels, cut ? "true" : "false", (double)(t_walk - t_scope) / 1e6,
+            (double)(t_scope - t0) / 1e6, (double)(t_rank - t_walk) / 1e6, (double)(t_units - t_rank) / 1e6,
             (double)(os_monotonic_ns() - t_units) / 1e6);
     for (int b = 0; b < terms.n; b++) {
         char id[33];
-        int seed = 0;
-        for (int w = 0; w < nwalked; w++) if (walked_term[w] == b) seed = 1;
+        int seed = !(hubs >> b & 1);
         api_hex_id(&terms.id[b], id);
         lp_buf_fmt(&out, "%s{\"text\":", b ? "," : "");
         lp_json_str(&out, terms.text[b], strlen(terms.text[b]));
@@ -651,14 +641,29 @@ void on_code_search(int c, const char *body) {
         lp_buf_fmt(&out, ",\"ms\":%.3f}", bridge_ms);
     } else lp_buf_byte(&out, ']');
     lp_buf_free(&binfo);
+    lp_buf_fmt(&out, ",\"match\":\"%s\",\"hub_limit\":%ld,\"node_limit\":%ld,\"incomplete\":%s,\"truncated\":%s,\"witness_id\":",
+               match, cap, most, cut || hubs ? "true" : "false", shown < hits.n ? "true" : "false");
+    if (witnesses == 1) lp_json_id(&out, &SCOPE_TRUNK); else lp_buf_cstr(&out, "null");
     lp_buf_fmt(&out, ",\"candidates\":{\"reached\":%zu,\"kept\":%zu},\"hits\":[", reached, hits.n);
     for (size_t i = 0; i < shown; i++) {
         CodeHit *h = &hits.v[i];
         char id[33];
         api_hex_id(&h->unit, id);
-        double score = total > 0 ? h->score * h->prior / (total * 2.2 / 1.3) : 0;
+        double score = total > 0 ? h->score / (total * (1 + k1)) : 0;
         lp_buf_fmt(&out, "%s{\"rank\":%zu,\"path\":", i ? "," : "", i + 1);
         lp_json_str(&out, h->path, strlen(h->path));
+        lp_buf_cstr(&out, ",\"scope\":");
+        lp_json_cstr(&out, file_scope(h->path));
+        lp_buf_cstr(&out, ",\"file\":");
+        lp_json_id(&out, &h->file);
+        lp_buf_fmt(&out, ",\"unit_length\":%" PRId64 ",\"matches\":[", h->held->length);
+        int emitted = 0;
+        for (int b = 0; b < terms.n; ++b) if ((h->keys >> b) & 1) {
+            lp_buf_fmt(&out, "%s{\"term\":%d,\"id\":", emitted++ ? "," : "", b);
+            lp_json_id(&out, &terms.id[b]);
+            lp_buf_fmt(&out, ",\"unit_occurrences\":%" PRIu64 "}", h->held->count[b]);
+        }
+        lp_buf_byte(&out, ']');
         lp_buf_fmt(&out,
                 ",\"line0\":%zu,\"line1\":%zu,\"id\":\"%s\",\"hilbert\":\"%016llx\",\"shared\":%d,"
                 "\"rerank\":%.6f,\"bm25\":%.6f,\"snippet\":",

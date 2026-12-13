@@ -8,7 +8,7 @@ ingest; it says so and stops where it does not.
 """
 import argparse, json, os, statistics, subprocess, sys, time
 
-QUERIES = [
+HISTORICAL = [
     ("retry with exponential backoff when the database connection drops", "Laplace/app/Laplace.Substrate/Ingestion/TransientErrorRetryPolicy.cs"),
     ("where are source keys mapped to their ingest command", "Laplace/app/Laplace.Cli/IngestDispatchTable.cs"),
     ("walk up the container index from claims to the trunks that hold them", "Laplace-Engine/src/walk.c"),
@@ -19,6 +19,21 @@ QUERIES = [
     ("diagnose who holds the measurement lane advisory lock", "Laplace/app/Laplace.Substrate/Crud/Npgsql/AdvisoryTxLock.cs"),
     ("decide whether a deployment drops and reseeds the database", "Laplace-Operations/seed-stamp.sh"),
     ("discrete Frechet distance between two trajectories of 4D coordinates", "Laplace-Native/src/geom4d.c"),
+]
+
+# Retain the earlier benchmark verbatim. Its removed services and pre-split
+# paths are unsuitable targets for a current workspace reading.
+CURRENT = [
+    ("how are a user and session composed into a persistent session handle", "Laplace-Engine/src/forward/program_session.c"),
+    HISTORICAL[1],
+    (HISTORICAL[2][0], "Laplace-postgres/src/provenance.c"),
+    (HISTORICAL[3][0], "Laplace-Native/src/consensus/consensus.c"),
+    HISTORICAL[4],
+    (HISTORICAL[5][0], "Laplace-Engine/src/ingest/recipe_decompose.c"),
+    HISTORICAL[6],
+    ("which files contain all of the matched terms under a witness trunk", "Laplace-postgres/src/frontier_gin_held.c"),
+    HISTORICAL[8],
+    (HISTORICAL[9][0], "Laplace-Native/src/geom/geom4d.c"),
 ]
 
 
@@ -98,27 +113,32 @@ def file_rank(hits, target):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('lpm')
+    ap.add_argument('--suite', choices=['current', 'historical'], default='current')
     ap.add_argument('--min-mrr', type=float, default=None, help='fail when the last scope scores below this')
     ap.add_argument('--scope', default='all', help='scopes to compare (all, code, docs)')
     ap.add_argument('--explain', help='write every candidate here (the last scope)')
     a = ap.parse_args()
+    queries = CURRENT if a.suite == 'current' else HISTORICAL
+    print(f'code-search-eval suite={a.suite}', flush=True)
     if not os.environ.get('LAPLACE_CONNINFO'):
         print('code-search-eval: LAPLACE_CONNINFO names no database (one holding the workspace-code ingest)', file=sys.stderr)
         return 2
     scopes = [f for f in a.scope.split(',') if f]
     table, summary, explained = [], {}, {}
+    incomplete = 0
     sess = McpSession(a.lpm)
     try:
-        probe, _ = sess.ask(QUERIES[0][0], scopes[0])
+        probe, _ = sess.ask(queries[0][0], scopes[0])
         if not probe.get('witnesses'):
             print('code-search-eval: the database holds no witness named ' + repr(probe.get('source')), file=sys.stderr)
             return 2
         for f in scopes:
             ranks, lat = [], []
-            for q, target in QUERIES:
+            for q, target in queries:
                 o, ms = sess.ask(q, f, explain=bool(a.explain) and f == scopes[-1])
                 if a.explain and f == scopes[-1]:
                     explained[q] = o
+                incomplete += int(bool(o.get('incomplete', o.get('cut'))))
                 hits = o['hits']
                 ranks.append(file_rank(hits, target))
                 lat.append(ms)
@@ -129,13 +149,14 @@ def main():
     finally:
         sess.close()
     print('code-search-eval   ' + '  '.join(f'{f:>8s}' for f in scopes) + '   target')
-    for i, (q, target) in enumerate(QUERIES):
+    for i, (q, target) in enumerate(queries):
         print(f'  {q[:60]:60s} ' + '  '.join(f'{(str(t[i]) if t[i] else "-"):>8s}' for t in table) + '   ' + target)
     for f in scopes:
         print(f'  {f:9s} ' + json.dumps(summary[f]))
+    print(f'incomplete searches: {incomplete}/{len(queries)*len(scopes)}')
     if a.explain:
         with open(a.explain, 'w', encoding='utf-8') as s:
-            json.dump({'queries': QUERIES, 'answers': explained}, s)
+            json.dump({'queries': queries, 'answers': explained}, s)
     if a.min_mrr is not None and summary[scopes[-1]]['mrr'] < a.min_mrr:
         print(f'code-search-eval: {scopes[-1]} mean reciprocal rank {summary[scopes[-1]]["mrr"]} is below {a.min_mrr}', file=sys.stderr)
         return 1
