@@ -15,6 +15,7 @@
  * position, once games are recorded) is a hub: its own names are read, the routes through it are not. */
 #include "api_internal.h"
 #include "chess_rules.h"
+#include "chess_search.h"
 #include "chess_tablebase.h"
 
 #define LINES_CAP 20000
@@ -351,5 +352,108 @@ void on_chess_tablebase(int c, const char *body){
     else lp_buf_cstr(&o, "null");
     if (pg) lp_buf_fmt(&o, ",\"claims\":%ld,\"database\":true}", claims); else lp_buf_cstr(&o, ",\"claims\":null,\"database\":false}");
     if (h) holds_free(h, nh); if (stood) lp_idmap_free(stood); free(hub); free(ply); free(p);
+    api_reply_buf(c, 200, &o);
+}
+
+/* /v1/chess_play {fen?, moves?, variant?, movetime_ms?, depth?}: select a verified move via lp_chess_search. */
+void on_chess_play(int c, const char *body){
+    char fen_in[256] = "";
+    char variant[64] = "Standard";
+    api_jstr(body, "fen", fen_in, sizeof fen_in);
+    api_jstr(body, "variant", variant, sizeof variant);
+    const LpChessLaw *law = lp_chess_law_named(variant, strlen(variant));
+    Bd b;
+    if (fen_in[0]) {
+        if (!lp_chess_board_law_fen(&b, fen_in, strlen(fen_in), law)) {
+            api_reply_error(c, 200, "invalid FEN", NULL);
+            return;
+        }
+    } else {
+        lp_chess_board_law_start(&b, law);
+    }
+
+    /* Optional moves array (UCI or SAN) applied in order before searching. */
+    const char *mkey = strstr(body, "\"moves\"");
+    if (mkey) {
+        const char *lb = strchr(mkey, '[');
+        const char *rb = lb ? strchr(lb, ']') : NULL;
+        if (lb && rb) {
+            const char *p = lb + 1;
+            while (p < rb) {
+                while (p < rb && *p != '"') p++;
+                if (p >= rb) break;
+                p++;
+                const char *q = p;
+                while (q < rb && *q != '"') q++;
+                size_t ml = (size_t)(q - p);
+                if (ml > 0 && ml < 16) {
+                    char tok[16]; memcpy(tok, p, ml); tok[ml] = 0;
+                    Mv all[LP_CHESS_MOVES]; int na = lp_chess_gen(&b, all);
+                    int idx = lp_chess_san_match(&b, tok, ml, all, na);
+                    if (idx < 0) {
+                        for (int i = 0; i < na; i++) {
+                            char u[8];
+                            if (lp_chess_move_uci(&all[i], &b, u) == 0 && !strcmp(u, tok)) { idx = i; break; }
+                        }
+                    }
+                    if (idx < 0) {
+                        api_reply_error(c, 200, "illegal move in moves[]", NULL);
+                        return;
+                    }
+                    lp_chess_make(&b, &all[idx]);
+                }
+                p = q + 1;
+            }
+        }
+    }
+
+    char cur_fen[LP_CHESS_FEN];
+    lp_chess_fen_of(&b, cur_fen);
+    LpChessSearchPolicy pol = lp_chess_search_policy();
+    int movetime_ms = 0, depth = 0;
+    if (api_jint(body, "movetime_ms", &movetime_ms) && movetime_ms >= 50 && movetime_ms <= 30000)
+        pol.max_wall_us = (uint64_t)movetime_ms * 1000ULL;
+    if (api_jint(body, "depth", &depth) && depth >= 1 && depth <= 16)
+        pol.max_depth = (int32_t)depth;
+
+    PGconn *pg = api_db();
+    LpChessSearchResult sr;
+    memset(&sr, 0, sizeof sr);
+    int rc = lp_chess_search(pg, cur_fen, variant, NULL, 0, 0, &pol, &sr);
+    if (rc != 0 || !sr.best_uci[0]) {
+        api_reply_error(c, 200, "no legal move or search failed", NULL);
+        return;
+    }
+
+    Mv all[LP_CHESS_MOVES]; int na = lp_chess_gen(&b, all);
+    for (int i = 0; i < na; i++) {
+        char u[8];
+        if (lp_chess_move_uci(&all[i], &b, u) == 0 && !strcmp(u, sr.best_uci)) {
+            lp_chess_make(&b, &all[i]);
+            break;
+        }
+    }
+    char next_fen[LP_CHESS_FEN];
+    lp_chess_fen_of(&b, next_fen);
+    lp_mask256 fm = lp_chess_board_form_mask(&b);
+    char desc[1024]; lp_chess_form_mask_describe(&fm, desc, sizeof desc);
+    char mhex[65];
+    snprintf(mhex, sizeof mhex, "%016llx%016llx%016llx%016llx",
+             (unsigned long long)fm.w[3], (unsigned long long)fm.w[2],
+             (unsigned long long)fm.w[1], (unsigned long long)fm.w[0]);
+
+    lp_buf o = { 0 };
+    lp_buf_cstr(&o, "{\"bestmove_uci\":"); lp_json_cstr(&o, sr.best_uci);
+    lp_buf_cstr(&o, ",\"bestmove_san\":"); lp_json_cstr(&o, sr.best_san[0] ? sr.best_san : sr.best_uci);
+    lp_buf_cstr(&o, ",\"next_fen\":"); lp_json_cstr(&o, next_fen);
+    lp_buf_fmt(&o, ",\"score_cp\":%d,\"depth\":%d,\"nodes\":%llu,\"wall_ms\":%llu,\"syzygy\":%s,\"mode\":",
+               (int)sr.score_cp, (int)sr.depth_reached,
+               (unsigned long long)sr.nodes_searched,
+               (unsigned long long)(sr.wall_us / 1000ULL),
+               sr.from_syzygy ? "true" : "false");
+    lp_json_cstr(&o, sr.source[0] ? sr.source : "substrate");
+    lp_buf_cstr(&o, ",\"form_mask\":"); lp_json_cstr(&o, mhex);
+    lp_buf_cstr(&o, ",\"form_flags\":"); lp_json_cstr(&o, desc);
+    lp_buf_byte(&o, '}');
     api_reply_buf(c, 200, &o);
 }
