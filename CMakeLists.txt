@@ -71,11 +71,12 @@ set_target_properties(lpm_program PROPERTIES OUTPUT_NAME lpm)
 target_include_directories(lpm_program PRIVATE native ${CMAKE_CURRENT_BINARY_DIR}
                            ${LAPLACE_ICU_DIR}/include)
 target_compile_options(lpm_program PRIVATE ${LP_C_FLAGS} -Wno-missing-field-initializers)
-if(WIN32)
-  target_sources(lpm_program PRIVATE ${LPM_CORE_SOURCES})
-  target_link_libraries(lpm_program PRIVATE laplace_http Laplace::engine_reader Laplace::os Laplace::text Laplace::ts_runtime ws2_32 ${LP_SYSLIBS})
-else()
-  target_link_libraries(lpm_program PRIVATE lpm_lib laplace_http Laplace::engine_reader Laplace::os Laplace::text Laplace::ts_runtime ${LP_SYSLIBS})
+# The standalone library and executable each own one Native configuration.
+# Linking the library back into lpm introduces a second copy of the static
+# cache slots, so the decomposer can miss the selection made by os_config_init.
+target_sources(lpm_program PRIVATE ${LPM_CORE_SOURCES})
+target_link_libraries(lpm_program PRIVATE laplace_http Laplace::engine_reader Laplace::os Laplace::text Laplace::ts_runtime ${LP_SYSLIBS})
+if(NOT WIN32)
   set_target_properties(lpm_lib lpm_program PROPERTIES
     BUILD_RPATH "${LAPLACE_ICU_DIR}/lib;${LAPLACE_PG_DIR}/lib"
     INSTALL_RPATH "\$ORIGIN/../lib;${LAPLACE_ICU_DIR}/lib;${LAPLACE_PG_DIR}/lib")

@@ -166,26 +166,36 @@ def runtime_environment(config, release):
     }
 
 
-def runtime_launchers(stage):
-    """Pin this immutable closure for the entire lifetime of each native client."""
-    (stage / '.runtime-lease').touch()
-    (stage / '.runtime-lease').chmod(0o444)
-    (stage / 'libexec').mkdir(exist_ok=True)
+def prepare_runtime_lease(stage):
+    """Native processes hold a shared lease from configuration through exit."""
+    lease = stage / '.runtime-lease'
+    lease.touch(exist_ok=False)
+    lease.chmod(0o444)
+
+
+def verify_bundle(stage):
+    """Reject an executable that selects ambient resources or cannot hold its own lease."""
+    import fcntl
     for name in ('laplace', 'lpm'):
-        program = stage / 'bin' / name
-        program.rename(stage / 'libexec' / name)
-        program.write_text('''#!/bin/sh
-set -eu
-root=$(dirname "$(dirname "$(readlink -f "$0")")")
-exec 9<"$root/.runtime-lease"
-flock --shared 9
-export LAPLACE_ENGINE="$root/bin/laplace" LAPLACE_RECIPES="$root/share/recipes" LAPLACE_MANIFEST="$root/share/manifest"
-export LAPLACE_TIER0="$root/share/prepared/tier0.bin" LAPLACE_FLAGS="$root/share/prepared/tier0.flags"
-export LAPLACE_HIGHWAY="$root/share/prepared/tier0.highway" LAPLACE_GRAMMARS="$root/share/grammars"
-export LAPLACE_FIRMWARE="$root/share/firmware/program.firmware"
-exec "$root/libexec/''' + name + '''" "$@"
-''')
-        program.chmod(0o755)
+        result = subprocess.run([stage / 'bin' / name, '--where'], text=True, capture_output=True,
+                                timeout=15, env={'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'})
+        if result.returncode:
+            raise ValueError(f'{name} bundle discovery failed: {result.stderr.strip()}')
+        state = json.loads(result.stdout)
+        with (stage / '.runtime-lease').open() as lease:
+            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            blocked = subprocess.run([stage / 'bin' / name, '--where'], capture_output=True, timeout=15,
+                                     env={'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'})
+            if blocked.returncode != 2 or b'runtime lease' not in blocked.stderr:
+                raise ValueError(f'{name} ignored an exclusive retirement lock')
+        if state['implementation'] != name or Path(state['bundle_root']).resolve() != stage.resolve():
+            raise ValueError(f'{name} did not discover the staged package')
+        for key, relative in (('tier0', 'prepared/tier0.bin'), ('flags', 'prepared/tier0.flags'),
+                              ('highway', 'prepared/tier0.highway'), ('chess', 'prepared/tier0.chess'),
+                              ('manifest', 'manifest'), ('recipes', 'recipes'), ('grammars', 'grammars'),
+                              ('firmware', 'firmware/program.firmware')):
+            if Path(state['resolved'][key]).resolve(strict=True) != (stage / 'share' / relative).resolve(strict=True):
+                raise ValueError(f"{name} selected another {key} resource: {state['resolved'][key]}")
 
 
 def package(config, output, clean_build=False):
@@ -307,7 +317,7 @@ def _package(config, output, clean_build=False):
     revisions = {}
     for repo in ('Laplace-MCP', 'Laplace-Engine', 'Laplace-Native', 'Laplace-Operations'):
         checkout = source / repo
-        if run(['git', '-C', checkout, 'status', '--porcelain', '--untracked-files=no'], capture_output=True).stdout.strip():
+        if run(['git', '-C', checkout, 'status', '--porcelain', '--untracked-files=normal'], capture_output=True).stdout.strip():
             raise ValueError('Commit the selected source before packaging: ' + repo)
         revisions[repo] = run(['git', '-C', checkout, 'rev-parse', 'HEAD'], capture_output=True).stdout.strip()
     build_identity = hashlib.sha256(json.dumps({'source': str(source.resolve()), 'builder': os.geteuid(), 'revisions': revisions}, sort_keys=True).encode()).hexdigest()
@@ -384,10 +394,12 @@ def _package(config, output, clean_build=False):
                         dependencies[fields[2]] = digest(dependency)
         verify_frozen_manifest(config, stage, environment)
         prepare_chess(stage, environment)
-        runtime_launchers(stage)
+        prepare_runtime_lease(stage)
+        verify_bundle(stage)
         files = {str(p.relative_to(stage)): digest(p) for p in sorted(stage.rglob('*')) if p.is_file()}
         receipt = {'schema': 'laplace.modular-package/v1', 'revisions': revisions,
-                   'files': files, 'host_dependencies': dependencies, 'runtime_lease': 'flock-v1'}
+                   'files': files, 'host_dependencies': dependencies, 'runtime_lease': 'flock-v1',
+                   'native_config': 'laplace.config/v1'}
         identity = hashlib.sha256(json.dumps(receipt, sort_keys=True).encode()).hexdigest()
         release = release_root / identity
         if release.exists():

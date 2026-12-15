@@ -3,38 +3,6 @@
  * connection string, type name, function name or search path enters a statement. */
 #include "api_internal.h"
 
-static const char CATALOG[] =
-    "SELECT p.oid::regprocedure::text, p.pronargs, "
-    "json_build_object('signature',p.oid::regprocedure::text,'name',p.proname,"
-    "'parameters',pg_get_function_arguments(p.oid),'arity',p.pronargs,"
-    "'returns',pg_get_function_result(p.oid),'description',obj_description(p.oid,'pg_proc'))::text,"
-    "format('%I.%I',n.nspname,p.proname),"
-    "(SELECT string_agg(format('a%s %I.%I',k,s.nspname,t.typname),',' ORDER BY k)"
-    " FROM unnest(p.proargtypes) WITH ORDINALITY AS arg(id,k)"
-    " JOIN pg_type t ON t.oid=arg.id JOIN pg_namespace s ON s.oid=t.typnamespace),"
-    /* PostGIS implicitly converts geometry to GeoJSON, losing M. Preserve the
-     * packed carrier and all four coordinate axes as PostGIS hex EWKB. */
-    "COALESCE((SELECT string_agg(format('r.%I%s AS %I',p.proargnames[k],"
-    " CASE WHEN t.typname IN ('geometry','_geometry') THEN '::text' ELSE '' END,"
-    " p.proargnames[k]),',' ORDER BY k)"
-    " FROM unnest(p.proallargtypes) WITH ORDINALITY AS a(id,k) JOIN pg_type t ON t.oid=a.id"
-    " WHERE p.proargmodes[k] IN ('o','b','t')),"
-    " CASE WHEN result.typname IN ('geometry','_geometry') THEN 'r.r::text AS value'"
-    " WHEN p.proargmodes IS NULL THEN 'r.r AS value' ELSE 'r.*' END)"
-    " FROM pg_proc p JOIN pg_type result ON result.oid=p.prorettype"
-    " JOIN pg_namespace n ON n.oid=p.pronamespace"
-    " JOIN pg_depend d ON d.classid='pg_proc'::regclass AND d.objid=p.oid AND d.deptype='e'"
-    " JOIN pg_extension e ON e.oid=d.refobjid AND d.refclassid='pg_extension'::regclass"
-    " WHERE e.extname='laplace' AND p.pronamespace=e.extnamespace AND left(p.proname,8)='laplace_'"
-    " AND p.prokind='f' AND p.provolatile IN ('s','i') AND NOT p.prosecdef"
-    " AND has_function_privilege(p.oid,'EXECUTE') AND has_schema_privilege(n.oid,'USAGE')"
-    " AND NOT EXISTS (SELECT FROM unnest(p.proargtypes) a(id) JOIN pg_type t ON t.oid=a.id"
-    " WHERE t.typname NOT IN ('bool','text','int2','int4','int8','float8','bytea','blake3','geometry',"
-    " '_bool','_text','_int2','_int4','_int8','_float8','_bytea','_blake3','_geometry'))"
-    " AND ($1::text IS NULL OR p.oid::regprocedure::text=$1)"
-    " AND ($2::text IS NULL OR strpos(p.proname,lower($2))>0)"
-    " ORDER BY p.proname COLLATE \"C\",p.oid::regprocedure::text COLLATE \"C\"";
-
 static void db_failure(int c, PGresult *r) {
     const char *state = r ? PQresultErrorField(r, PG_DIAG_SQLSTATE) : NULL;
     /* Returning arbitrary PostgreSQL detail could echo private argument data. */
@@ -50,29 +18,18 @@ static void invoke(int c, PGconn *pg, PGresult *catalog, lp_json *doc, uint32_t 
         api_reply_error(c, 400, "supply every input in signature order", PQgetvalue(catalog, 0, 0));
         return;
     }
-    lp_buf sql = {0}, input = {0}, out = {0};
-    lp_buf_fmt(&sql, "SELECT row_to_json(v) FROM (SELECT %s FROM ", PQgetvalue(catalog, 0, 5));
-    if (count) lp_buf_fmt(&sql, "pg_catalog.jsonb_to_record($1::jsonb) AS x(%s), LATERAL ", PQgetvalue(catalog, 0, 4));
-    lp_buf_fmt(&sql, "%s(", PQgetvalue(catalog, 0, 3));
+    lp_buf input = {0}, out = {0};
     lp_buf_byte(&input, '{');
     for (int i = 0; i < count; ++i) {
         size_t n = 0;
         const char *raw = lp_json_text(doc, lp_json_item(doc, args, i), &n);
         lp_buf_fmt(&input, "%s\"a%d\":", i ? "," : "", i + 1);
         lp_buf_put(&input, raw, n);
-        lp_buf_fmt(&sql, "%sx.a%d", i ? "," : "", i + 1);
     }
-    lp_buf_cstr(&sql, ") AS r) AS v");
-    /* This bounds only an explicitly requested response, never the evidence
-     * the operator can consider. Fetch the extra row to report incompleteness. */
-    if (max_rows) lp_buf_fmt(&sql, " LIMIT %" PRId64, max_rows + 1);
-    lp_buf_byte(&sql, 0);
     lp_buf_byte(&input, '}');
     lp_buf_byte(&input, 0);
-    const char *values[] = { (char *)input.b };
-    PGresult *r = PQexecParams(pg, (char *)sql.b, count ? 1 : 0, NULL, values, NULL, NULL, 0);
+    PGresult *r = db_invoke_read_operation(pg, catalog, (char *)input.b, max_rows);
     lp_buf_free(&input);
-    lp_buf_free(&sql);
     if (!r || PQresultStatus(r) != PGRES_TUPLES_OK) {
         db_failure(c, r);
     } else {
@@ -123,8 +80,11 @@ static void operations(int c, const char *body, bool call) {
     }
     PGconn *pg = api_cc_db(c);
     if (pg) {
-        const char *values[] = {call ? name : NULL, call ? NULL : name};
-        PGresult *r = PQexecParams(pg, CATALOG, 2, NULL, values, NULL, NULL, 0);
+        Args params = {0};
+        if (call) arg_text(&params, name); else arg_null(&params);
+        if (!call && name) arg_text(&params, name); else arg_null(&params);
+        PGresult *r = db_call_try(pg, LP_SQL_READ_OPERATIONS, &params, NULL, 0);
+        args_free(&params);
         if (!r || PQresultStatus(r) != PGRES_TUPLES_OK) db_failure(c, r);
         else if (call) {
             if (PQntuples(r) == 1) invoke(c, pg, r, doc, args, max_rows);

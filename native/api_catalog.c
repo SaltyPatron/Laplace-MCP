@@ -86,7 +86,10 @@ void on_ingest_status(int c, const char *body) {
         PQclear(r);
     }
     lp_buf_cstr(&out, "],\"logs\":");
-    const char *ld = getenv("LAPLACE_INGEST_LOGS"), *lr = getenv("LAPLACE_INGEST_RUNS"), *work = getenv("LAPLACE_WORK");
+    const os_config_t *cfg = os_config();
+    const char *ld = cfg->mcp_ingest_logs[0] ? cfg->mcp_ingest_logs : NULL;
+    const char *lr = cfg->mcp_ingest_runs[0] ? cfg->mcp_ingest_runs : NULL;
+    const char *work = cfg->work[0] ? cfg->work : NULL;
     char dir[4096] = "", runs[4096] = "";
     if (ld && *ld) snprintf(dir, sizeof dir, "%s", ld);
     else if (work && *work) snprintf(dir, sizeof dir, "%s/logs/ingest", work);

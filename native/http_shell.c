@@ -360,12 +360,13 @@ static int token_take(const char *v, size_t n) {
     return 1;
 }
 
-static int serve_token_load(const char *env_name, const char *file_env_name) {
+static int serve_token_load(const char *env_name, const char *file_env_name, const char *file_default) {
     SERVE_TOKEN[0] = 0;
     SERVE_TOKEN_N = 0;
     const char *e = getenv(env_name);
     if (e && *e) return token_take(e, strlen(e));
     const char *f = getenv(file_env_name);
+    if (!f || !*f) f = file_default;
     if (!f || !*f) return 0;
     FILE *fp = fopen(f, "rb");
     if (!fp) { perror(f); return 0; }
@@ -410,9 +411,10 @@ static int request_authorized(const char *req, const char *head_end) {
 int lp_http_serve(const char *host, int port, const lp_http_shell *shell) {
     const char *env_name      = (shell && shell->token_env && shell->token_env[0]) ? shell->token_env : "LAPLACE_MCP_TOKEN";
     const char *file_env_name = (shell && shell->token_file_env && shell->token_file_env[0]) ? shell->token_file_env : "LAPLACE_MCP_TOKEN_FILE";
+    const char *file_default  = (shell && shell->token_file && shell->token_file[0]) ? shell->token_file : NULL;
     const char *sname         = (shell && shell->server_name && shell->server_name[0]) ? shell->server_name : "Laplace-MCP";
 
-    if (!serve_token_load(env_name, file_env_name)) {
+    if (!serve_token_load(env_name, file_env_name, file_default)) {
         fprintf(stderr, "lpm serve: no token: set %s, or %s to a file with its "
                         "%s line (at least 32 characters, no whitespace); refusing to listen unauthenticated\n",
                 env_name, file_env_name, env_name);

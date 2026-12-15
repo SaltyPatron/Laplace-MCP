@@ -280,8 +280,9 @@ static lp_idmap *code_scope(PGconn *pg, Reader *rd, const char *name, int *witne
 /* a positive count from the environment, dflt when it is not set; a value that is not one is refused (500), never
  * read as the default */
 static int env_count(int c, const char *name, long dflt, long *out) {
-    const char *v = getenv(name);
     *out = dflt;
+    if (os_config()->explicit_config) return 1;
+    const char *v = getenv(name);
     if (!v || !*v) return 1;
     char *e = NULL;
     long x = strtol(v, &e, 10);
@@ -311,17 +312,22 @@ static int bridge_has(const char *list, const char *w) {     /* list: "\na\nb\n"
 static char *bridge_query(const char *query, lp_buf *info, double *ms, const char **error) {
     uint64_t t0 = os_monotonic_ns();
     *error = NULL;
-    const char *lang = getenv("LAPLACE_CODE_BRIDGE_LANGUAGE"), *nc = getenv("LAPLACE_CODE_BRIDGE_CONCEPTS");
-    if (!lang || !*lang) lang = "en";
-    char concepts[8] = "2", *end = NULL;
-    if (nc && *nc) {
-        long k = strtol(nc, &end, 10);
-        if (end == nc || *end || k < 1 || k > 99) {
-            *ms = 0;
-            *error = "{\"error\":\"LAPLACE_CODE_BRIDGE_CONCEPTS is a whole number from 1 to 99\"}";
-            return NULL;
+    const os_config_t *cfg = os_config();
+    const char *lang = cfg->code_bridge_language[0] ? cfg->code_bridge_language : "en";
+    char concepts[8];
+    snprintf(concepts, sizeof concepts, "%d", (cfg->code_bridge_concepts >= 1 && cfg->code_bridge_concepts <= 99) ? cfg->code_bridge_concepts : 2);
+    if (!cfg->explicit_config) {
+        const char *nc = getenv("LAPLACE_CODE_BRIDGE_CONCEPTS");
+        char *end = NULL;
+        if (nc && *nc) {
+            long k = strtol(nc, &end, 10);
+            if (end == nc || *end || k < 1 || k > 99) {
+                *ms = 0;
+                *error = "{\"error\":\"LAPLACE_CODE_BRIDGE_CONCEPTS is a whole number from 1 to 99\"}";
+                return NULL;
+            }
+            snprintf(concepts, sizeof concepts, "%ld", k);
         }
-        snprintf(concepts, sizeof concepts, "%ld", k);
     }
     lp_buf out = { 0 }, seen = { 0 };
     lp_buf_cstr(&out, query);
@@ -451,7 +457,8 @@ void on_code_search(int c, const char *body) {
     }
     int intersect = !strcmp(match, "all");
     api_jstr(body, "path", under, sizeof under);
-    const char *es = getenv("LAPLACE_CODE_SOURCE");
+    const os_config_t *cfg = os_config();
+    const char *es = cfg->code_source[0] ? cfg->code_source : NULL;
     if (!api_jstr(body, "source", source, sizeof source) || !source[0])
         snprintf(source, sizeof source, "%s", es && *es ? es : "Laplace Workspace");
     char scope_s[8] = "all";
@@ -462,14 +469,15 @@ void on_code_search(int c, const char *body) {
         }
     } else snprintf(scope_s, sizeof scope_s, "all");
     long cap, most;
-    if (!env_count(c, "LAPLACE_CODE_HUB", 4096, &cap) || !env_count(c, "LAPLACE_CODE_NODES", 400000, &most)) return;
+    if (!env_count(c, "LAPLACE_CODE_HUB", (long)(cfg->code_hub > 0 ? cfg->code_hub : 4096), &cap) ||
+        !env_count(c, "LAPLACE_CODE_NODES", (long)(cfg->code_nodes > 0 ? cfg->code_nodes : 400000), &most)) return;
     PGconn *pg = api_cc_db(c);
     if (!pg) return;
     uint64_t t0 = os_monotonic_ns();
 
     /* bridge (LAPLACE_CODE_BRIDGE): the query's words joined by what the database's wordnets attest of them */
-    const char *be = getenv("LAPLACE_CODE_BRIDGE");
-    int bridge = api_jbool(body, "bridge", be && *be && strcmp(be, "0"));
+    int bridge_default = cfg->code_bridge;
+    int bridge = api_jbool(body, "bridge", bridge_default);
     lp_buf binfo = { 0 };
     double bridge_ms = 0;
     const char *bridge_error = NULL;
@@ -684,7 +692,8 @@ void on_code_search(int c, const char *body) {
 void on_reindex(int c, const char *body) {
     char path[4096] = "";
     api_jstr(body, "path", path, sizeof path);
-    const char *src = getenv("LAPLACE_CODE_INGEST");
+    const os_config_t *cfg = os_config();
+    const char *src = cfg->code_ingest[0] ? cfg->code_ingest : NULL;
     if (path[0]) {
         if (!(path[0] == '/' || (path[0] && path[1] == ':'))) { api_http(c, 400, "{\"error\":\"path is absolute\"}"); return; }
         if (!os_exists(path)) { api_http(c, 400, "{\"error\":\"path does not exist\"}"); return; }
@@ -720,7 +729,8 @@ void on_rerank(int c, const char *body) {
         api_http(c, 400, "{\"error\":\"top_n is from 1 to the number of documents\"}");
         return;
     }
-    if (!env_count(c, "LAPLACE_CODE_HUB", 4096, &cap)) { for (size_t i = 0; i < nd; i++) free(docs[i]); return; }
+    const os_config_t *cfg = os_config();
+    if (!env_count(c, "LAPLACE_CODE_HUB", (long)(cfg->code_hub > 0 ? cfg->code_hub : 4096), &cap)) { for (size_t i = 0; i < nd; i++) free(docs[i]); return; }
     PGconn *pg = api_cc_db(c);
     if (!pg) { for (size_t i = 0; i < nd; i++) free(docs[i]); return; }
     uint64_t t0 = os_monotonic_ns();

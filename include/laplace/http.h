@@ -18,6 +18,7 @@ typedef struct lp_http_shell {
     const char *tools_json;
     const char *token_env;
     const char *token_file_env;
+    const char *token_file;
     int  (*init)(void *ctx);
     void (*finish_request)(void *ctx);
     int  (*call_tool)(int conn, const char *name, const char *args_json, void *ctx);

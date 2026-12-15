@@ -227,7 +227,8 @@ static const void *chess_grammar(const char *name) {
     static int nlang;
     for (int i = 0; i < nlang; i++) if (!strcmp(names[i], name)) return langs[i];
     char so[512], sym[96];
-    const char *dir = getenv("LAPLACE_GRAMMARS");
+    const os_config_t *cfg = os_config();
+    const char *dir = cfg->grammars[0] ? cfg->grammars : NULL;
     snprintf(so, sizeof so, "%s/libtree-sitter-%s" OS_DLL_SUFFIX, dir && *dir ? dir : LPM_GRAMMARS_DEFAULT, name);
     if (!os_exists(so)) return NULL;
     void *h = os_dl_open(so);

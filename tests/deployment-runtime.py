@@ -198,7 +198,7 @@ class Deployment(unittest.TestCase):
         prepared = stage / 'share/prepared'
         prepared.mkdir(parents=True)
         shutil.copyfile(os.environ['LAPLACE_TIER0'], prepared / 'tier0.bin')
-        deployment.runtime_launchers(stage)
+        deployment.prepare_runtime_lease(stage)
         alias = self.work / 'current'
         alias.symlink_to(stage, target_is_directory=True)
         with deployment.candidate_listener([alias / 'bin/lpm'], self.environment, self.work) as (base, token):

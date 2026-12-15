@@ -21,13 +21,10 @@ static _Thread_local PGconn *tl_pool_pg = NULL;
 static _Thread_local char tl_db_err[512];
 
 static int db_pool_limit(void) {
-    const char *env = getenv("LAPLACE_DB_POOL_SIZE");
-    if (!env || !*env) return DB_POOL_DEFAULT;
-    char *end = NULL;
-    long v = strtol(env, &end, 10);
-    if (end == env || v < 1) return 1;
+    int v = os_config()->db_pool_size;
+    if (v < 1) return DB_POOL_DEFAULT;
     if (v > DB_POOL_MAX) return DB_POOL_MAX;
-    return (int)v;
+    return v;
 }
 
 const char *api_db_error(void) {
@@ -47,8 +44,8 @@ void api_db_release(void) {
 }
 
 void api_engine_resolve(void) {
-    const char *e = getenv("LAPLACE_ENGINE");
-    if (e && *e) ENGINE = e;
+    const os_config_t *c = os_config();
+    if (c->engine[0]) ENGINE = c->engine;
 }
 
 void api_hex_id(const lp_id *id, char out[33]) {

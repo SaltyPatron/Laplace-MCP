@@ -183,6 +183,12 @@ void on_degrees(int c, const char *body) {
     api_on_engine(c, av);
 }
 
+int api_serve_with_token(const char *host, int port, const char *token_file) {
+    lp_http_shell shell = *api_lpm_shell();
+    if (token_file && *token_file) shell.token_file = token_file;
+    return lp_http_serve(host, port, &shell);
+}
+
 int api_serve(const char *host, int port) {
-    return lp_http_serve(host, port, api_lpm_shell());
+    return api_serve_with_token(host, port, NULL);
 }

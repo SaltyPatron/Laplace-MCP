@@ -76,31 +76,78 @@ static int cmd_id(int argc, char **argv) {
 }
 
 static int cmd_serve(int argc, char **argv) {
-    /* serve [HOST [PORT]]: an argument, else LAPLACE_MCP_HOST and LAPLACE_MCP_PORT, else what this build was configured with */
-    const char *eh = getenv("LAPLACE_MCP_HOST"), *ep = getenv("LAPLACE_MCP_PORT");
-    const char *host = argc > 0 ? argv[0] : eh && *eh ? eh : LPM_HOST_DEFAULT;
-    int port = argc > 1 ? atoi(argv[1]) : ep && *ep ? atoi(ep) : LPM_PORT_DEFAULT;
-    return api_serve(host, port);
+    /* serve [--host HOST] [--port PORT] [--token-file FILE] [HOST [PORT]] */
+    const os_config_t *cfg = os_config();
+    const char *host = cfg->mcp_host[0] ? cfg->mcp_host : LPM_HOST_DEFAULT;
+    int port = cfg->mcp_port > 0 ? cfg->mcp_port : LPM_PORT_DEFAULT;
+    const char *token_file = cfg->mcp_token_explicit && cfg->mcp_token_file[0] ? cfg->mcp_token_file : NULL;
+    int pos = 0;
+    for (int i = 0; i < argc; i++) {
+        if (!strcmp(argv[i], "--host") && i + 1 < argc) { host = argv[++i]; }
+        else if (!strcmp(argv[i], "--port") && i + 1 < argc) { port = atoi(argv[++i]); }
+        else if (!strcmp(argv[i], "--token-file") && i + 1 < argc) { token_file = argv[++i]; }
+        else if (pos == 0) { host = argv[i]; pos++; }
+        else if (pos == 1) { port = atoi(argv[i]); pos++; }
+    }
+    return api_serve_with_token(host, port, token_file);
 }
 
 int main(int argc, char **argv) {
-    db_conninfo_default(LPM_CONNINFO_DEFAULT);         /* laplace_db(): LAPLACE_CONNINFO, else what lpm was built with */
-    if (argc < 2) {
-        fprintf(stderr, "usage: lpm check | id STRING | text STRING | serve [HOST [PORT]] | mcp\n");
+    db_conninfo_default(LPM_CONNINFO_DEFAULT);
+    const char *cli_config = NULL, *cli_profile = NULL, *cli_db = NULL;
+    int want_where = 0;
+    /* The installed "laplace mcp [command ...]" alias forwards argv intact.
+       A bare "mcp" still selects the stdio transport. */
+    int argi = argc > 2 && !strcmp(argv[1], "mcp") ? 2 : 1;
+    while (argi < argc) {
+        if ((!strcmp(argv[argi], "--config") || !strcmp(argv[argi], "-C")) && argi + 1 < argc) {
+            cli_config = argv[argi + 1]; argi += 2;
+        } else if (!strcmp(argv[argi], "--profile") && argi + 1 < argc) {
+            cli_profile = argv[argi + 1]; argi += 2;
+        } else if (!strcmp(argv[argi], "-d") && argi + 1 < argc) {
+            cli_db = argv[argi + 1]; argi += 2;
+        } else if (!strcmp(argv[argi], "--where")) {
+            want_where = 1; argi++;
+        } else {
+            break;
+        }
+    }
+
+    char cfg_err[512] = "";
+    if (!os_config_init(cli_config, cli_profile, cfg_err, sizeof cfg_err)) {
+        fprintf(stderr, "lpm: %s\n", cfg_err[0] ? cfg_err : "configuration failed");
         return 2;
     }
-    if (!strcmp(argv[1], "check")) return cmd_check();
-    if (!strcmp(argv[1], "id")) return cmd_id(argc - 2, argv + 2);
-    if (!strcmp(argv[1], "text")) {
-        if (argc < 3) return fail("usage: lpm text STRING");
+    if (cli_db) db_conninfo_override(cli_db);
+
+    if (want_where || (argi < argc && !strcmp(argv[argi], "config"))) {
+        lp_buf out = { 0 };
+        os_config_where_json("lpm", &out);
+        fwrite(out.b, 1, out.n, stdout);
+        lp_buf_free(&out);
+        return 0;
+    }
+
+    int rem_argc = argc - (argi - 1);
+    char **rem_argv = argv + (argi - 1);
+    rem_argv[0] = argv[0];
+
+    if (rem_argc < 2) {
+        fprintf(stderr, "usage: lpm [--config FILE] [--profile NAME] [-d DB] [--where] check | id STRING | text STRING | serve [--host H] [--port P] [--token-file F] [HOST [PORT]] | mcp\n");
+        return 2;
+    }
+    if (!strcmp(rem_argv[1], "check")) return cmd_check();
+    if (!strcmp(rem_argv[1], "id")) return cmd_id(rem_argc - 2, rem_argv + 2);
+    if (!strcmp(rem_argv[1], "text")) {
+        if (rem_argc < 3) return fail("usage: lpm text STRING");
         Lpm *ix = lpm_new(NULL);
         if (!ix) return fail("tier 0 did not map");
-        lpm_show_text(ix, (const uint8_t *)argv[2], strlen(argv[2]), stdout);
+        lpm_show_text(ix, (const uint8_t *)rem_argv[2], strlen(rem_argv[2]), stdout);
         lpm_free(ix);
         return 0;
     }
-    if (!strcmp(argv[1], "serve")) return cmd_serve(argc - 2, argv + 2);
-    if (!strcmp(argv[1], "mcp")) return api_mcp_stdio();
-    fprintf(stderr, "unknown command %s\n", argv[1]);
+    if (!strcmp(rem_argv[1], "serve")) return cmd_serve(rem_argc - 2, rem_argv + 2);
+    if (!strcmp(rem_argv[1], "mcp")) return api_mcp_stdio();
+    fprintf(stderr, "unknown command %s\n", rem_argv[1]);
     return 2;
 }
