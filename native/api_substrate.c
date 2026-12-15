@@ -380,7 +380,7 @@ void on_search(int c, const char *body) {
             noo++;
         }
     }
-    if (nco > 1) qsort(order, (size_t)nco, sizeof(SearchClaimOrder), search_claim_order_cmp);
+    if (nco > 1) lp_sort(order, (size_t)nco, sizeof(SearchClaimOrder), search_claim_order_cmp);
     int ncret = nco, noret = noo;
     if (fan > 0) {
         if (ncret > fan) ncret = fan;

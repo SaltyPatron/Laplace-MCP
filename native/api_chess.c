@@ -188,7 +188,7 @@ static void emit_openings(lp_buf *o, const Book *b, int key){
     for (size_t i = 0; i < b->nroutes; i++) { if (b->routes[i].key != key) continue; const Named *named = named_of(b, &b->routes[i].position); if (!named) continue;
         bool fresh; lp_idmap_put(once, &named->position, &fresh); if (!fresh) continue;
         s[n++] = (Shown){ named, named->has_line ? named->plies : b->routes[i].plies }; }
-    qsort(s, n, sizeof(Shown), shown_order);
+    lp_sort(s, n, sizeof(Shown), shown_order);
     lp_buf_byte(o, '[');
     for (size_t i = 0; i < n; i++) { if (i) lp_buf_byte(o, ','); emit_opening(o, b, s[i].n, s[i].plies, 1); }
     lp_buf_byte(o, ']'); lp_idmap_free(once); free(s);

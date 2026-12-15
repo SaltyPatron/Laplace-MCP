@@ -432,7 +432,7 @@ void on_code_where(int c, const char *body) {
         found[nf++]=f;
     }
     /* CwFile is the first member: preserve definition-first ordering. */
-    qsort(found,nf,sizeof *found,cw_file_cmp);
+    lp_sort(found,nf,sizeof *found,cw_file_cmp);
     char idh[33]; api_hex_id(&trunk.id,idh);
     lp_buf out={0};
     lp_buf_cstr(&out,"{\"query\":"); lp_json_str(&out,name,strlen(name));

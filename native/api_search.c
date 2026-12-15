@@ -571,7 +571,7 @@ void on_code_search(int c, const char *body) {
             if ((h->keys >> b) & 1) h->score += idf[b] * tf * (1 + k1) / (tf + norm);
         }
     }
-    if (hits.n) qsort(hits.v, hits.n, sizeof *hits.v, hit_cmp);
+    if (hits.n) lp_sort(hits.v, hits.n, sizeof *hits.v, hit_cmp);
     int explain = api_jbool(body, "explain", 0);
     size_t shown = explain ? hits.n : hits.n < (size_t)limit ? hits.n : (size_t)limit;
 
@@ -795,7 +795,7 @@ void on_rerank(int c, const char *body) {
     free(ucoords);
     free(uhas);
 
-    qsort(items, nd, sizeof *items, cmp_rerank_item);
+    lp_sort(items, nd, sizeof *items, cmp_rerank_item);
     size_t shown = (size_t)top_n < nd ? (size_t)top_n : nd;
     double ms = (double)(os_monotonic_ns() - t0) / 1e6;
     lp_buf out = { 0 };

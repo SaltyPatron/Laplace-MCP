@@ -162,7 +162,7 @@ static void is_logs(lp_buf *o, const char *dir, const char *unset, const char *w
             if (want[0] && strcmp(x.name, want)) continue;
             lp_push(&logs, x);
         }
-        qsort(logs.v, logs.n, sizeof *logs.v, is_log_cmp);
+        lp_sort(logs.v, logs.n, sizeof *logs.v, is_log_cmp);
         lp_buf_cstr(o, "{\"dir\":");
         lp_json_str(o, dir, strlen(dir));
         lp_buf_fmt(o, ",\"%s\":[", run ? "steps" : "runs");
