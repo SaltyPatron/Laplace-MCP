@@ -171,9 +171,9 @@ const char *lp_http_capture_end(int stdio_mode, int *code_out) {
 static void reply_rpc_error(int conn, const char *id_raw, int code, const char *message) {
     lp_buf out = { 0 };
     const char *id = id_raw ? id_raw : "null";
-    char head[128];
-    int hn = snprintf(head, sizeof head, "{\"jsonrpc\":\"2.0\",\"id\":%s,\"error\":{\"code\":%d,\"message\":", id, code);
-    lp_buf_put(&out, head, (size_t)hn);
+    lp_buf_cstr(&out, "{\"jsonrpc\":\"2.0\",\"id\":");
+    lp_buf_cstr(&out, id);
+    lp_buf_fmt(&out, ",\"error\":{\"code\":%d,\"message\":", code);
     lp_json_str(&out, message, strlen(message));
     lp_buf_put(&out, "}}", 2);
     lp_buf_put(&out, "", 1);
@@ -201,7 +201,7 @@ void lp_mcp_rpc(int conn, const char *body, const lp_http_shell *shell) {
     const char *id_tok = (id_node != LP_JSON_NONE) ? lp_json_text(doc, id_node, &id_len) : NULL;
     char *id_raw = (id_tok && id_len > 0) ? shell_strdup_len(id_tok, id_len) : shell_strdup_len("null", 4);
 
-    if (!strcmp(method, "notifications/initialized") || !strncmp(method, "notifications/", 14)) {
+    if (id_node == LP_JSON_NONE || !strcmp(method, "notifications/initialized") || !strncmp(method, "notifications/", 14)) {
         lp_json_free(doc);
         free(method);
         free(id_raw);
@@ -213,13 +213,17 @@ void lp_mcp_rpc(int conn, const char *body, const lp_http_shell *shell) {
 
     if (!strcmp(method, "initialize")) {
         const char *ver = "2025-03-26";
-        char *ver_alloc = NULL;
         if (params != LP_JSON_NONE && lp_json_kind(doc, params) == LP_JSON_OBJECT) {
             size_t vn = 0;
             const char *vs = lp_json_string(doc, lp_json_get(doc, params, "protocolVersion"), &vn);
             if (vs && vn > 0 && !memchr(vs, 0, vn)) {
-                ver_alloc = shell_strdup_len(vs, vn);
-                ver = ver_alloc;
+                if ((vn == 10 && !memcmp(vs, "2024-11-05", 10)) ||
+                    (vn == 10 && !memcmp(vs, "2025-03-26", 10)) ||
+                    (vn == 10 && !memcmp(vs, "2025-06-18", 10))) {
+                    ver = !memcmp(vs, "2024-11-05", 10) ? "2024-11-05"
+                        : !memcmp(vs, "2025-06-18", 10) ? "2025-06-18"
+                        : "2025-03-26";
+                }
             }
         }
         const char *sname = (shell->server_name && shell->server_name[0]) ? shell->server_name : "laplace";
@@ -236,7 +240,6 @@ void lp_mcp_rpc(int conn, const char *body, const lp_http_shell *shell) {
         lp_buf_cstr(&out, "}}}");
         lp_buf_put(&out, "", 1);
         lp_json_free(doc);
-        free(ver_alloc);
         free(method);
         free(id_raw);
         lp_http_reply(conn, 200, (const char *)out.b);
@@ -292,10 +295,16 @@ void lp_mcp_rpc(int conn, const char *body, const lp_http_shell *shell) {
         char *tool_name = shell_strdup_len(ts, tn);
 
         uint32_t args_node = lp_json_get(doc, params, "arguments");
+        if (args_node != LP_JSON_NONE && lp_json_kind(doc, args_node) != LP_JSON_OBJECT) {
+            lp_json_free(doc);
+            free(method);
+            free(tool_name);
+            reply_rpc_error(conn, id_raw, -32602, "arguments must be an object");
+            free(id_raw);
+            return;
+        }
         size_t alen = 0;
-        const char *atok = (args_node != LP_JSON_NONE && lp_json_kind(doc, args_node) == LP_JSON_OBJECT)
-                         ? lp_json_text(doc, args_node, &alen)
-                         : NULL;
+        const char *atok = (args_node != LP_JSON_NONE) ? lp_json_text(doc, args_node, &alen) : NULL;
         char *args_json = (atok && alen > 0) ? shell_strdup_len(atok, alen) : shell_strdup_len("{}", 2);
 
         lp_json_free(doc);
@@ -444,9 +453,19 @@ int lp_http_serve(const char *host, int port, const lp_http_shell *shell) {
     for (;;) {
         int c = (int)accept(s, NULL, NULL);
         if (c < 0) continue;
+#ifdef _WIN32
+        DWORD sock_timeout_ms = 30000;
+        setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, (const char *)&sock_timeout_ms, sizeof sock_timeout_ms);
+        setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, (const char *)&sock_timeout_ms, sizeof sock_timeout_ms);
+#else
+        struct timeval sock_timeout = { 30, 0 };
+        setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &sock_timeout, sizeof sock_timeout);
+        setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, &sock_timeout, sizeof sock_timeout);
+#endif
         char *req = malloc(1 << 20);
         if (!req) { close_sock(c); continue; }
         size_t got = 0, rcap = 1 << 20;
+        int bad_len = 0, too_large = 0;
         while (got + 1 < rcap) {
             lp_ssize_t r = recv(c, req + got, (int)(rcap - 1 - got), 0);
             if (r <= 0) break;
@@ -455,12 +474,45 @@ int lp_http_serve(const char *host, int port, const lp_http_shell *shell) {
             char *hb = strstr(req, "\r\n\r\n");
             if (!hb) continue;
             long need = 0;
-            const char *cl = strstr(req, "Content-Length:");
-            if (!cl) cl = strstr(req, "content-length:");
-            if (cl) need = strtol(cl + 15, NULL, 10);
-            if ((long)(got - (size_t)(hb + 4 - req)) >= need) break;
+            /* Case-insensitive Content-Length scan strictly within headers [req, hb). */
+            for (const char *h = req; h < hb; ) {
+                const char *eol = strstr(h, "\r\n");
+                if (!eol || eol > hb) eol = hb;
+                if ((size_t)(eol - h) >= 15) {
+                    static const char cl_name[] = "content-length:";
+                    int match = 1;
+                    for (int k = 0; k < 15; k++) {
+                        unsigned char ch = (unsigned char)h[k];
+                        if (ch >= 'A' && ch <= 'Z') ch = (unsigned char)(ch - 'A' + 'a');
+                        if (ch != (unsigned char)cl_name[k]) { match = 0; break; }
+                    }
+                    if (match) {
+                        char *endp = NULL;
+                        need = strtol(h + 15, &endp, 10);
+                        if (endp == h + 15 || need < 0) bad_len = 1;
+                        break;
+                    }
+                }
+                h = eol + 2;
+            }
+            if (bad_len) break;
+            size_t hdr_len = (size_t)(hb + 4 - req);
+            if ((size_t)need >= rcap - hdr_len) { too_large = 1; break; }
+            if ((long)(got - hdr_len) >= need) break;
         }
         req[got] = 0;
+        if (bad_len) {
+            lp_http_reply(c, 400, "{\"error\":\"invalid Content-Length\"}");
+            free(req);
+            close_sock(c);
+            continue;
+        }
+        if (too_large) {
+            lp_http_reply(c, 413, "{\"error\":\"payload too large\"}");
+            free(req);
+            close_sock(c);
+            continue;
+        }
         char method[16] = "GET", path[256] = "/";
         sscanf(req, "%15s %255s", method, path);
         char *q = strchr(path, '?');
@@ -498,10 +550,29 @@ int lp_mcp_stdio(const lp_http_shell *shell) {
 #endif
     if (shell && shell->init && shell->init(shell->ctx) != 0) return 1;
     size_t cap = 1 << 20;
+    const size_t max_cap = 16u << 20;
     char *line = malloc(cap);
     if (!line) return 1;
-    while (fgets(line, (int)cap, stdin)) {
-        size_t len = strlen(line);
+    for (;;) {
+        size_t len = 0;
+        int eof = 0;
+        for (;;) {
+            if (!fgets(line + len, (int)(cap - len), stdin)) {
+                if (len == 0) eof = 1;
+                break;
+            }
+            len += strlen(line + len);
+            if (len > 0 && line[len - 1] == '\n') break;
+            if (len + 1 < cap) break;
+            if (cap >= max_cap) break;
+            size_t ncap = cap * 2;
+            if (ncap > max_cap) ncap = max_cap;
+            char *grown = realloc(line, ncap);
+            if (!grown) { eof = 1; break; }
+            line = grown;
+            cap = ncap;
+        }
+        if (eof) break;
         while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) line[--len] = 0;
         if (!len) continue;
         lp_http_capture_begin(1);

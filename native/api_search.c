@@ -180,7 +180,18 @@ static void query_terms(PGconn *pg, const char *s, Terms *t, size_t *qnodes, siz
         Terms kept = { .overflow = t->overflow };
         for (int w = 0; w < t->n; w++) if (!strstr(runs.text[i], t->text[w]) || !strcmp(runs.text[i], t->text[w])) { kept.id[kept.n] = t->id[w]; memcpy(kept.text[kept.n], t->text[w], sizeof t->text[w]); kept.n++; }
         *t = kept;
-        term_add(t, runs.text[i], 0, strlen(runs.text[i]));
+        /* Preserve the exact full-length BLAKE3 ID computed in runs.id[i] rather than
+         * re-hashing the 127-byte truncated display text in runs.text[i]. */
+        int dup = 0;
+        for (int w = 0; w < t->n; w++) if (lp_id_eq(&t->id[w], &runs.id[i])) { dup = 1; break; }
+        if (!dup) {
+            if (t->n >= 64) t->overflow = 1;
+            else {
+                t->id[t->n] = runs.id[i];
+                memcpy(t->text[t->n], runs.text[i], sizeof t->text[t->n]);
+                t->n++;
+            }
+        }
     }
     t->overflow |= runs.overflow;
     lp_idmap_free(seen);
@@ -695,7 +706,7 @@ void on_reindex(int c, const char *body) {
     const os_config_t *cfg = os_config();
     const char *src = cfg->code_ingest[0] ? cfg->code_ingest : NULL;
     if (path[0]) {
-        if (!(path[0] == '/' || (path[0] && path[1] == ':'))) { api_http(c, 400, "{\"error\":\"path is absolute\"}"); return; }
+        if (!(path[0] == '/' || (isalpha((unsigned char)path[0]) && path[1] == ':'))) { api_http(c, 400, "{\"error\":\"path is absolute\"}"); return; }
         if (!os_exists(path)) { api_http(c, 400, "{\"error\":\"path does not exist\"}"); return; }
     }
     char *av[] = { (char *)ENGINE, "ingest", path[0] ? path : (char *)(src && *src ? src : "workspace-code"), NULL };
@@ -723,14 +734,11 @@ void on_rerank(int c, const char *body) {
     size_t nd = api_parse_str_array(body, "documents", docs, 256);
     if (!nd) { api_http(c, 400, "{\"error\":\"documents\"}"); return; }
     int top_n = (int)nd;
-    long cap;
     if (api_jint(body, "top_n", &top_n) && (top_n < 1 || (size_t)top_n > nd)) {
         for (size_t i = 0; i < nd; i++) free(docs[i]);
         api_http(c, 400, "{\"error\":\"top_n is from 1 to the number of documents\"}");
         return;
     }
-    const os_config_t *cfg = os_config();
-    if (!env_count(c, "LAPLACE_CODE_HUB", (long)(cfg->code_hub > 0 ? cfg->code_hub : 4096), &cap)) { for (size_t i = 0; i < nd; i++) free(docs[i]); return; }
     PGconn *pg = api_cc_db(c);
     if (!pg) { for (size_t i = 0; i < nd; i++) free(docs[i]); return; }
     uint64_t t0 = os_monotonic_ns();

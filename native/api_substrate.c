@@ -532,9 +532,10 @@ void on_forward(int c, const char *body) {
         api_http(c, 500, "{\"error\":\"tier0\"}");
         return;
     }
+    if (np > 256) np = 256;
     PGconn *pg = api_db();
     if (!pg) {
-        api_http(c, 503, "{\"error\":\"database\"}");
+        api_reply_error(c, 503, "database", api_db_error());
         return;
     }
     lp_id pids[256];
@@ -584,12 +585,14 @@ void on_shape(int c, const char *body) {
         api_http(c, 500, "{\"error\":\"tier0\"}");
         return;
     }
+    if (na > 256) na = 256;
+    if (nb > 256) nb = 256;
     char ida[33], idb[33];
     api_hex_id(&ta.id, ida);
     api_hex_id(&tb.id, idb);
     PGconn *pg = api_db();
     if (!pg) {
-        api_http(c, 503, "{\"error\":\"database\"}");
+        api_reply_error(c, 503, "database", api_db_error());
         return;
     }
     lp_id idsa[256], idsb[256];

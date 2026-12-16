@@ -31,6 +31,13 @@ void on_ingest_status(int c, const char *body) {
     size_t cap = (size_t)1 << 20;
     lp_id *kid = malloc(sizeof(lp_id) * cap), *recs = calloc((size_t)nw + 1, sizeof(lp_id));
     size_t *nfiles = calloc((size_t)nw + 1, sizeof(size_t));
+    if (!kid || !recs || !nfiles) {
+        free(kid); free(recs); free(nfiles);
+        reader_free(rd);
+        PQclear(r);
+        api_reply_error(c, 500, "out of memory", NULL);
+        return;
+    }
     for (int i = 0; i < nw; i++) {
         lp_id id;
         memcpy(id.b, PQgetvalue(r, i, 0), 16);

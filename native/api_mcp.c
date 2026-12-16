@@ -40,11 +40,11 @@ static const lp_mcp_tool LPM_TOOLS[] = {
       "{\"type\":\"object\",\"properties\":{\"fen\":{\"type\":\"string\"},\"moves\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"variant\":{\"type\":\"string\"},\"movetime_ms\":{\"type\":\"integer\",\"minimum\":50,\"maximum\":30000},\"depth\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":16}},\"required\":[],\"additionalProperties\":false}",
       on_chess_play },
     { "chess_players",
-      "Browse players in stored chess records.",
+      "Browse players in stored chess records (supports name, online handle, and FIDE ID search with FIDE profile/title unification).",
       "{\"type\":\"object\",\"properties\":{\"search\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"},\"offset\":{\"type\":\"integer\"}},\"required\":[],\"additionalProperties\":false}",
       on_chess_players },
     { "chess_player",
-      "Read a player's game history and opponents by recorded name.",
+      "Read a player's game history, opponents, linked online aliases, and FIDE profile by recorded name, online handle, or FIDE ID.",
       "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"},\"offset\":{\"type\":\"integer\"},\"opponents\":{\"type\":\"integer\"}},\"required\":[\"name\"],\"additionalProperties\":false}",
       on_chess_player },
     { "chess_games",
@@ -108,19 +108,19 @@ static const lp_mcp_tool LPM_TOOLS[] = {
       "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[]}",
       on_reindex },
     { "rerank",
-      "Deterministic Laplace reranker: scores candidate documents against a query by the inverse frequency, over the database's containment index, of the query's terms (UAX #29 word segments and unspaced runs) each document holds, as a share of all the query's terms.",
+      "Deterministic Laplace reranker: scores candidate documents against a query by continuous substrate salience (laplace_salience info_bits) and 4D curve Frechet distance (lp_frechet4) over unpacked entity.coord.",
       "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"documents\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"top_n\":{\"type\":\"integer\"}},\"required\":[\"query\",\"documents\"]}",
       on_rerank },
     { "search",
-      "Name text on the client from tier 0, or take an ID the caller already holds. The trunk and non-atomic constituent references are read with holds_above. A scalar stays in the path, in its place, with its codepoint. Discovery matches report database or canonical-cache presence; a calculated root is not a discovery match. Member query ordinals remain distinct. Stored tiers are returned separately from the computed text modality tier. fan, when sent, caps how many claims and occurrences are returned; omitted, all of them are.",
-      "{\"type\":\"object\",\"properties\":{\"input\":{\"type\":\"string\"},\"id\":{\"type\":\"string\"},\"fan\":{\"type\":\"integer\"}},\"required\":[]}",
+      "Name text on the client from tier 0, or take an ID the caller already holds. The trunk and non-atomic constituent references are read with holds_above. Discovery matches report database or canonical-cache presence; a calculated root is not a discovery match. fan caps claims and occurrences (default cap 4096); display controls optional text realization.",
+      "{\"type\":\"object\",\"properties\":{\"input\":{\"type\":\"string\"},\"id\":{\"type\":\"string\"},\"fan\":{\"type\":\"integer\"},\"display\":{\"type\":\"boolean\"}},\"required\":[]}",
       on_search },
     { "embeddings",
       "Same call shape as an embedding endpoint. Returns the Laplace entity ID, tier, 4D coordinate (also exposed as OpenAI-compatible embedding array), Hilbert value, and constituent IDs. Does not touch the database.",
-      "{\"type\":\"object\",\"properties\":{\"input\":{\"type\":\"string\"},\"inputs\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[]}",
+      "{\"type\":\"object\",\"properties\":{\"input\":{\"oneOf\":[{\"type\":\"string\"},{\"type\":\"array\",\"items\":{\"type\":\"string\"}}]},\"inputs\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[]}",
       on_embeddings },
     { "shape",
-      "Discrete Frechet distance between two texts, laplace_frechet4d on the stored coordinates of their constituents.",
+      "Discrete 4D Frechet distance (lp_frechet4) between two texts over their resolved constituent entity.coord trajectories (falling back to deterministic client coordinates for unstored entities).",
       "{\"type\":\"object\",\"properties\":{\"input\":{\"type\":\"string\"},\"other\":{\"type\":\"string\"}},\"required\":[\"input\",\"other\"]}",
       on_shape },
     { "forward",
@@ -269,6 +269,8 @@ static void on_surface(int c) {
                "{\"method\":\"GET\",\"path\":\"/health/ready\"},"
                "{\"method\":\"GET\",\"path\":\"/v1/schema\"},"
                "{\"method\":\"GET\",\"path\":\"/v1/surface\"},"
+               "{\"method\":\"POST\",\"path\":\"/embeddings\"},"
+               "{\"method\":\"POST\",\"path\":\"/rerank\"},"
                "{\"method\":\"POST\",\"path\":\"/mcp\"}],"
                "\"database_catalog\":\"/v1/api\",\"engine_catalog\":\"/v1/describe\"}");
     api_reply_buf(c, 200, &out);
@@ -284,8 +286,18 @@ static int dispatch_tool(int c, const char *name, const char *body) {
     return 0;
 }
 
+static int is_jsonrpc_body(const char *body) {
+    if (!body || !body[0]) return 0;
+    lp_json *doc = lp_json_parse_prefix(body, strlen(body), NULL);
+    if (!doc) return 0;
+    int is_rpc = (lp_json_kind(doc, LP_JSON_ROOT) == LP_JSON_OBJECT &&
+                  lp_json_get(doc, LP_JSON_ROOT, "jsonrpc") != LP_JSON_NONE);
+    lp_json_free(doc);
+    return is_rpc;
+}
+
 void api_dispatch(int c, const char *method, const char *path, const char *body) {
-    if (!strcmp(path, "/mcp") && strstr(body, "\"jsonrpc\"")) {
+    if (!strcmp(path, "/mcp") && is_jsonrpc_body(body)) {
         lp_mcp_rpc(c, body, api_lpm_shell());
         return;
     }

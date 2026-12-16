@@ -357,15 +357,49 @@ void on_chess_tablebase(int c, const char *body){
 
 /* /v1/chess_play {fen?, moves?, variant?, movetime_ms?, depth?}: select a verified move via lp_chess_search. */
 void on_chess_play(int c, const char *body){
+    lp_json *doc = body ? lp_json_parse(body, strlen(body)) : NULL;
+    if (!doc || lp_json_kind(doc, LP_JSON_ROOT) != LP_JSON_OBJECT) {
+        if (doc) lp_json_free(doc);
+        api_reply_error(c, 400, "invalid JSON object", NULL);
+        return;
+    }
+
     char fen_in[256] = "";
     char variant[64] = "Standard";
-    api_jstr(body, "fen", fen_in, sizeof fen_in);
-    api_jstr(body, "variant", variant, sizeof variant);
+    size_t slen = 0;
+    const char *fs = lp_json_string(doc, lp_json_get(doc, LP_JSON_ROOT, "fen"), &slen);
+    if (fs && slen > 0) {
+        if (slen >= sizeof fen_in || memchr(fs, 0, slen)) {
+            lp_json_free(doc);
+            api_reply_error(c, 400, "invalid FEN", NULL);
+            return;
+        }
+        memcpy(fen_in, fs, slen);
+        fen_in[slen] = 0;
+    }
+    const char *vs = lp_json_string(doc, lp_json_get(doc, LP_JSON_ROOT, "variant"), &slen);
+    if (vs && slen > 0) {
+        if (slen >= sizeof variant || memchr(vs, 0, slen)) {
+            lp_json_free(doc);
+            api_reply_error(c, 400, "unknown chess variant", NULL);
+            return;
+        }
+        memcpy(variant, vs, slen);
+        variant[slen] = 0;
+    }
+
     const LpChessLaw *law = lp_chess_law_named(variant, strlen(variant));
+    if (!law) {
+        lp_json_free(doc);
+        api_reply_error(c, 400, "unknown chess variant", variant);
+        return;
+    }
+
     Bd b;
     if (fen_in[0]) {
         if (!lp_chess_board_law_fen(&b, fen_in, strlen(fen_in), law)) {
-            api_reply_error(c, 200, "invalid FEN", NULL);
+            lp_json_free(doc);
+            api_reply_error(c, 400, "invalid FEN", NULL);
             return;
         }
     } else {
@@ -373,65 +407,96 @@ void on_chess_play(int c, const char *body){
     }
 
     /* Optional moves array (UCI or SAN) applied in order before searching. */
-    const char *mkey = strstr(body, "\"moves\"");
-    if (mkey) {
-        const char *lb = strchr(mkey, '[');
-        const char *rb = lb ? strchr(lb, ']') : NULL;
-        if (lb && rb) {
-            const char *p = lb + 1;
-            while (p < rb) {
-                while (p < rb && *p != '"') p++;
-                if (p >= rb) break;
-                p++;
-                const char *q = p;
-                while (q < rb && *q != '"') q++;
-                size_t ml = (size_t)(q - p);
-                if (ml > 0 && ml < 16) {
-                    char tok[16]; memcpy(tok, p, ml); tok[ml] = 0;
-                    Mv all[LP_CHESS_MOVES]; int na = lp_chess_gen(&b, all);
-                    int idx = lp_chess_san_match(&b, tok, ml, all, na);
-                    if (idx < 0) {
-                        for (int i = 0; i < na; i++) {
-                            char u[8];
-                            if (lp_chess_move_uci(&all[i], &b, u) == 0 && !strcmp(u, tok)) { idx = i; break; }
-                        }
-                    }
-                    if (idx < 0) {
-                        api_reply_error(c, 200, "illegal move in moves[]", NULL);
-                        return;
-                    }
-                    lp_chess_make(&b, &all[idx]);
-                }
-                p = q + 1;
-            }
+    uint32_t mnode = lp_json_get(doc, LP_JSON_ROOT, "moves");
+    if (mnode != LP_JSON_NONE) {
+        if (lp_json_kind(doc, mnode) != LP_JSON_ARRAY) {
+            lp_json_free(doc);
+            api_reply_error(c, 400, "moves must be an array of strings", NULL);
+            return;
         }
+        uint32_t nm = lp_json_count(doc, mnode);
+        for (uint32_t mi = 0; mi < nm; mi++) {
+            size_t ml = 0;
+            const char *ms = lp_json_string(doc, lp_json_item(doc, mnode, mi), &ml);
+            if (!ms || ml == 0 || ml >= 16 || memchr(ms, 0, ml)) {
+                lp_json_free(doc);
+                api_reply_error(c, 400, "invalid move token in moves[]", NULL);
+                return;
+            }
+            char tok[16];
+            memcpy(tok, ms, ml);
+            tok[ml] = 0;
+            Mv all[LP_CHESS_MOVES];
+            int na = lp_chess_gen(&b, all);
+            int idx = lp_chess_san_match(&b, tok, ml, all, na);
+            if (idx < 0) {
+                for (int i = 0; i < na; i++) {
+                    char u[8];
+                    if (lp_chess_move_uci(&all[i], &b, u) == 0 && !strcmp(u, tok)) { idx = i; break; }
+                }
+            }
+            if (idx < 0) {
+                lp_json_free(doc);
+                api_reply_error(c, 400, "illegal move in moves[]", tok);
+                return;
+            }
+            lp_chess_make(&b, &all[idx]);
+        }
+    }
+
+    LpChessSearchPolicy pol = lp_chess_search_policy();
+    uint32_t mt_node = lp_json_get(doc, LP_JSON_ROOT, "movetime_ms");
+    if (mt_node != LP_JSON_NONE) {
+        int64_t mv = 0;
+        if (!lp_json_get_i64(doc, LP_JSON_ROOT, "movetime_ms", &mv) || mv < 50 || mv > 30000) {
+            lp_json_free(doc);
+            api_reply_error(c, 400, "movetime_ms must be an integer in 50..30000", NULL);
+            return;
+        }
+        pol.max_wall_us = (uint64_t)mv * 1000ULL;
+    }
+    uint32_t d_node = lp_json_get(doc, LP_JSON_ROOT, "depth");
+    if (d_node != LP_JSON_NONE) {
+        int64_t dv = 0;
+        if (!lp_json_get_i64(doc, LP_JSON_ROOT, "depth", &dv) || dv < 1 || dv > 16) {
+            lp_json_free(doc);
+            api_reply_error(c, 400, "depth must be an integer in 1..16", NULL);
+            return;
+        }
+        pol.max_depth = (int32_t)dv;
+    }
+    lp_json_free(doc);
+
+    PGconn *pg = api_db();
+    if (!pg) {
+        api_reply_error(c, 503, "database", api_db_error());
+        return;
     }
 
     char cur_fen[LP_CHESS_FEN];
     lp_chess_fen_of(&b, cur_fen);
-    LpChessSearchPolicy pol = lp_chess_search_policy();
-    int movetime_ms = 0, depth = 0;
-    if (api_jint(body, "movetime_ms", &movetime_ms) && movetime_ms >= 50 && movetime_ms <= 30000)
-        pol.max_wall_us = (uint64_t)movetime_ms * 1000ULL;
-    if (api_jint(body, "depth", &depth) && depth >= 1 && depth <= 16)
-        pol.max_depth = (int32_t)depth;
-
-    PGconn *pg = api_db();
     LpChessSearchResult sr;
     memset(&sr, 0, sizeof sr);
     int rc = lp_chess_search(pg, cur_fen, variant, NULL, 0, 0, &pol, &sr);
     if (rc != 0 || !sr.best_uci[0]) {
-        api_reply_error(c, 200, "no legal move or search failed", NULL);
+        api_reply_error(c, 400, "no legal move or search failed", NULL);
         return;
     }
 
-    Mv all[LP_CHESS_MOVES]; int na = lp_chess_gen(&b, all);
+    Mv all[LP_CHESS_MOVES];
+    int na = lp_chess_gen(&b, all);
+    int applied = 0;
     for (int i = 0; i < na; i++) {
         char u[8];
         if (lp_chess_move_uci(&all[i], &b, u) == 0 && !strcmp(u, sr.best_uci)) {
             lp_chess_make(&b, &all[i]);
+            applied = 1;
             break;
         }
+    }
+    if (!applied) {
+        api_reply_error(c, 500, "search returned illegal move", sr.best_uci);
+        return;
     }
     char next_fen[LP_CHESS_FEN];
     lp_chess_fen_of(&b, next_fen);

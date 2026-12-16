@@ -2,7 +2,7 @@
 
 void on_ingest(int c, const char *body) {
     char path[4096];
-    if (!api_jstr(body, "path", path, sizeof path) || !(path[0] == '/' || (path[0] && path[1] == ':'))) {
+    if (!api_jstr(body, "path", path, sizeof path) || !(path[0] == '/' || (isalpha((unsigned char)path[0]) && path[1] == ':'))) {
         api_http(c, 400, "{\"error\":\"path\"}");
         return;
     }
