@@ -3,6 +3,52 @@
  * connection string, type name, function name or search path enters a statement. */
 #include "api_internal.h"
 
+#define OP_CATALOG_CACHE_MAX 128
+
+typedef struct {
+    char *sig;
+    PGresult *catalog;
+} OpCatalogEntry;
+
+static pthread_mutex_t op_cache_mu = PTHREAD_MUTEX_INITIALIZER;
+static OpCatalogEntry op_cache[OP_CATALOG_CACHE_MAX];
+static int op_cache_n;
+
+static const PGresult *op_cache_find(const char *sig) {
+    const PGresult *hit = NULL;
+    pthread_mutex_lock(&op_cache_mu);
+    for (int i = 0; i < op_cache_n; i++) {
+        if (strcmp(op_cache[i].sig, sig) == 0) {
+            hit = op_cache[i].catalog;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&op_cache_mu);
+    return hit;
+}
+
+/* Stores a 1-row immutable PGresult for sig if room remains; returns 1 if
+ * ownership of catalog transferred to the cache, 0 if caller must PQclear it. */
+static int op_cache_put(const char *sig, PGresult *catalog) {
+    int stored = 0;
+    pthread_mutex_lock(&op_cache_mu);
+    int exists = 0;
+    for (int i = 0; i < op_cache_n; i++) {
+        if (strcmp(op_cache[i].sig, sig) == 0) { exists = 1; break; }
+    }
+    if (!exists && op_cache_n < OP_CATALOG_CACHE_MAX) {
+        char *copy = strdup(sig);
+        if (copy) {
+            op_cache[op_cache_n].sig = copy;
+            op_cache[op_cache_n].catalog = catalog;
+            op_cache_n++;
+            stored = 1;
+        }
+    }
+    pthread_mutex_unlock(&op_cache_mu);
+    return stored;
+}
+
 static void db_failure(int c, PGresult *r) {
     const char *state = r ? PQresultErrorField(r, PG_DIAG_SQLSTATE) : NULL;
     /* Returning arbitrary PostgreSQL detail could echo private argument data. */
@@ -12,7 +58,7 @@ static void db_failure(int c, PGresult *r) {
 
 /* Convert the positional JSON values in one typed record, so arrays and nulls
  * pass through PostgreSQL's type input functions. Never reparse SQL literals. */
-static void invoke(int c, PGconn *pg, PGresult *catalog, lp_json *doc, uint32_t args, int64_t max_rows) {
+static void invoke(int c, PGconn *pg, const PGresult *catalog, lp_json *doc, uint32_t args, int64_t max_rows) {
     int count = atoi(PQgetvalue(catalog, 0, 1));
     if ((int)lp_json_count(doc, args) != count) {
         api_reply_error(c, 400, "supply every input in signature order", PQgetvalue(catalog, 0, 0));
@@ -80,15 +126,28 @@ static void operations(int c, const char *body, bool call) {
     }
     PGconn *pg = api_cc_db(c);
     if (pg) {
+        if (call) {
+            const PGresult *cached = op_cache_find(name);
+            if (cached) {
+                invoke(c, pg, cached, doc, args, max_rows);
+                lp_json_free(doc);
+                return;
+            }
+        }
         Args params = {0};
         if (call) arg_text(&params, name); else arg_null(&params);
         if (!call && name) arg_text(&params, name); else arg_null(&params);
         PGresult *r = db_call_try(pg, LP_SQL_READ_OPERATIONS, &params, NULL, 0);
         args_free(&params);
+        int keep_cached = 0;
         if (!r || PQresultStatus(r) != PGRES_TUPLES_OK) db_failure(c, r);
         else if (call) {
-            if (PQntuples(r) == 1) invoke(c, pg, r, doc, args, max_rows);
-            else api_reply_error(c, 400, "unknown or unavailable read signature", NULL);
+            if (PQntuples(r) == 1) {
+                invoke(c, pg, r, doc, args, max_rows);
+                keep_cached = op_cache_put(name, r);
+            } else {
+                api_reply_error(c, 400, "unknown or unavailable read signature", NULL);
+            }
         } else {
             lp_buf out = {0};
             lp_buf_fmt(&out, "{\"read_only\":true,\"count\":%d,\"operations\":[", PQntuples(r));
@@ -99,7 +158,7 @@ static void operations(int c, const char *body, bool call) {
             lp_buf_cstr(&out, "]}");
             api_reply_buf(c, 200, &out);
         }
-        PQclear(r);
+        if (!keep_cached) PQclear(r);
     }
     lp_json_free(doc);
 }
