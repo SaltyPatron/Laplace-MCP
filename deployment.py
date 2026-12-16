@@ -223,6 +223,9 @@ def package_resources(config, source, stage, recipe_grammars=None):
             artifacts.materialize_file(config[key], stage / 'share/prepared' / name, store)
         artifacts.materialize_file(config['flags'] + '.layout', stage / 'share/prepared/tier0.flags.layout', store)
         grammars = artifacts.grammar_inputs(config['grammars'], recipe_grammars)
+        if (source / 'Laplace-Engine/recipes/pdf.recipe').is_file() and not {
+                'pdfium.so', 'pdfium-LICENSES.txt'} <= grammars.keys():
+            raise ValueError('PDF recipe requires PDFium with redistribution notices')
         for grammar in grammars.values():
             artifacts.materialize_file(grammar, stage / 'share/grammars' / grammar.name, store)
 
