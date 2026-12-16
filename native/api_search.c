@@ -344,22 +344,19 @@ static char *bridge_query(const char *query, lp_buf *info, double *ms, const cha
     lp_buf_cstr(&out, query);
     lp_buf_byte(&seen, '\n');
     lp_buf_byte(info, '{');
+    Terms qt;
+    code_terms(query, &qt);
     int words = 0, added = 0, first = 1;
-    for (const char *p = query; *p && words < 16;) {
-        while (*p && !isalpha((unsigned char)*p)) p++;
-        const char *s = p;
-        while (*p && isalpha((unsigned char)*p)) p++;
-        size_t l = (size_t)(p - s);
+    for (int qi = 0; qi < qt.n && words < 16; qi++) {
+        const char *w = qt.text[qi];
+        size_t l = strlen(w);
         if (l < 3 || l > 40) continue;
-        char w[48];
-        for (size_t i = 0; i < l; i++) w[i] = (char)tolower((unsigned char)s[i]);
-        w[l] = 0;
         lp_buf_byte(&seen, 0);
         if (bridge_has((const char *)seen.b, w)) { seen.n--; continue; }
         seen.n--;
         lp_buf_fmt(&seen, "%s\n", w);
         words++;
-        char *av[] = { (char *)ENGINE, "translate", "-n", concepts, w, (char *)lang, (char *)lang, NULL };
+        char *av[] = { (char *)ENGINE, "translate", "-n", concepts, "--", (char *)w, (char *)lang, (char *)lang, NULL };
         char *log = NULL;
         int code = 0;
         if (!os_run_captured(av, 20, (size_t)1 << 22, &log, &code) || code != 0) {

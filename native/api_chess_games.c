@@ -1231,12 +1231,12 @@ void on_chess_players(int c, const char *body){
     arg_text_bin(&args, search, strlen(search));
     arg_i32(&args, limit);
     arg_i32(&args, offset);
-    char err[256];
+    char err[256] = "";
     PGresult *res = db_call_try(pg, LP_SQL_CHESS_PLAYERS, &args, err, sizeof err);
     args_free(&args);
     if (!res || PQresultStatus(res) != PGRES_TUPLES_OK || PQntuples(res) != 1 || PQgetisnull(res, 0, 0)) {
         if (res) PQclear(res);
-        unavailable(c);
+        api_reply_error(c, 503, "database", err[0] ? err : api_db_error());
         return;
     }
     const char *pg_json = PQgetvalue(res, 0, 0);
@@ -1382,7 +1382,7 @@ void on_chess_player(int c, const char *body){
     arg_i32(&cp_args, limit);
     arg_i32(&cp_args, offset);
     arg_i32(&cp_args, opponents);
-    char cp_err[256];
+    char cp_err[256] = "";
     PGresult *res = db_call_try(pg, LP_SQL_CHESS_PLAYER, &cp_args, cp_err, sizeof cp_err);
     args_free(&cp_args);
     lp_buf_free(&arr);
@@ -1392,7 +1392,7 @@ void on_chess_player(int c, const char *body){
         lp_vec_free(&alias_extras);
         fide_profile_free(&fide);
         load_free(&L);
-        unavailable(c);
+        api_reply_error(c, 503, "database", cp_err[0] ? cp_err : api_db_error());
         return;
     }
 

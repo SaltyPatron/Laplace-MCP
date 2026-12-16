@@ -315,6 +315,7 @@ void on_file_outline(int c, const char *body) {
     api_jstr(body, "path", want, sizeof want);
     api_jstr(body, "file", fid, sizeof fid);
     if (!want[0] && !fid[0]) { api_http(c, 400, "{\"error\":\"path or file\"}"); return; }
+    if (want[0] && fid[0]) { api_http(c, 400, "{\"error\":\"supply either path or file, not both\"}"); return; }
     PGconn *pg = api_db();
     if (!pg) {
         api_reply_error(c, 503, "database", api_db_error());

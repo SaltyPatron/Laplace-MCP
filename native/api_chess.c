@@ -265,8 +265,30 @@ static size_t game_positions(PGconn *pg, const char *pgn, const lp_id *line_id, 
 /* POST /v1/chess_game_openings {pgn} | {line} | {pgns: [...]}: per game {line, plies: [{ply, position, openings}],
  * deepest, out_of_book_at}; for pgns, [{deepest}] in their order (null where a game does not replay). */
 void on_chess_game_openings(int c, const char *body){
+    int has_pgns = api_jvalue(body, "pgns") != NULL;
+    int has_pgn  = api_jvalue(body, "pgn") != NULL;
+    int has_line = api_jvalue(body, "line") != NULL;
+    if (has_pgns + has_pgn + has_line > 1) {
+        api_reply_error(c, 400, "supply only one of pgn, line, or pgns", NULL);
+        return;
+    }
+    if (has_pgns) {
+        lp_json *doc = body ? lp_json_parse(body, strlen(body)) : NULL;
+        uint32_t pn = doc ? lp_json_get(doc, LP_JSON_ROOT, "pgns") : LP_JSON_NONE;
+        if (!doc || pn == LP_JSON_NONE || lp_json_kind(doc, pn) != LP_JSON_ARRAY) {
+            if (doc) lp_json_free(doc);
+            api_reply_error(c, 400, "pgns must be an array of strings", NULL);
+            return;
+        }
+        uint32_t ntotal = lp_json_count(doc, pn);
+        lp_json_free(doc);
+        if (ntotal > GAMES_MAX) {
+            api_reply_error(c, 400, "pgns exceeds maximum of 512 games", NULL);
+            return;
+        }
+    }
     PGconn *pg = api_db(); if (!pg) { db_unavailable(c); return; }
-    if (api_jvalue(body, "pgns")) {
+    if (has_pgns) {
         char *list[GAMES_MAX]; size_t ngames = api_parse_str_array(body, "pgns", list, GAMES_MAX), total = 0;
         lp_id *all = malloc(sizeof(lp_id) * (ngames ? ngames : 1) * (GAME_PLIES + 1)); size_t *count = calloc(ngames ? ngames : 1, sizeof(size_t));
         for (size_t g = 0; g < ngames; g++) { lp_id line; count[g] = game_positions(pg, list[g], NULL, all + total, &line); total += count[g]; free(list[g]); }
