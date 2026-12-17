@@ -63,6 +63,7 @@ void on_code_callers(int c, const char *body) {
         FoDecl *dl = NULL;
         char *text = NULL;
         size_t tl = 0, nd = fo_outline(pg, rd, &d.node[i].id, &dl, &text, &tl);
+        if (!text) { free(path); cut = 1; continue; }
         CcLines *by = calloc(nd + 1, sizeof *by), alone = {0};
         const char *nm = text;
         while ((nm = cc_word(text, nm, text + tl, name))) {
@@ -152,6 +153,7 @@ void on_code_callees(int c, const char *body) {
         FoDecl *dl = NULL;
         char *text = NULL, *whole = NULL;
         size_t tl = 0, nd = fo_outline(pg, rd, &d.node[i].id, &dl, &text, &tl);
+        if (!text) { free(path); cut = 1; continue; }
         whole = text; text = NULL;
         for (size_t q = 0; q < nd && ndef < 16; q++) {
             if (strcmp(dl[q].name, name) || dl[q].start == SIZE_MAX) continue;

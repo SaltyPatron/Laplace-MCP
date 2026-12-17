@@ -597,6 +597,7 @@ void on_code_search(int c, const char *body) {
         lp_push(&units, h->unit);
         size_t tn = lens[i];
         char *text = texts[i];
+        if (!text) { cut = 1; h->line0 = h->line1 = 0; continue; }
         int whole = !memcmp(h->unit.b, h->file.b, 16);
         char *unit = whole ? strdup("") : reader_text(rd, &h->unit, (size_t)1 << 20);
         const char *at = unit[0] ? strstr(text, unit) : NULL;

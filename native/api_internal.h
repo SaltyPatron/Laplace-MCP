@@ -62,7 +62,11 @@ static inline void api_reply_error(int c, int code, const char *err, const char 
     api_reply_buf(c, code, &b);
 }
 
-typedef struct { char *kind, *name, *source; size_t line, start, length, name_at; } FoDecl;
+typedef struct {
+    char *kind, *name, *source;
+    size_t line, start, length, name_at;
+    lp_id subject, claim, syntax, identifier;
+} FoDecl;
 
 size_t cw_lines(const char *text, size_t upto);
 int fo_word(char c);

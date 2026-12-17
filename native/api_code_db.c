@@ -112,17 +112,7 @@ static int cw_file_cmp(const void *a, const void *b) {
 /* ---- file_outline: what a file declares, from the database. The file is found by its name: up from the name through
  * the OS's record of it (its metadata) to the trunk whose first vertex is that record, and its pathname ends in the path
  * asked for (or the file is named by its ID, as code_where returns it). What a code recipe says of a file is a record
- * of typed declaration claims, one a declaration, in the file's order (or one claim, its own record). Each is at the first
- * line at or after the one before it where its name stands as a word in the file's recorded text. */
-static int fo_hex(const char *s, lp_id *id) {
-    if (strlen(s) != 32) return 0;
-    for (int b = 0; b < 16; b++) {
-        unsigned v;
-        if (sscanf(s + b * 2, "%2x", &v) != 1) return 0;
-        id->b[b] = (uint8_t)v;
-    }
-    return 1;
-}
+ * of typed declaration claims. Source coordinates come from the original syntax trajectory. */
 /* What a file says, read a level at a time: the vertices of the file and of every record and holds node below it, each
  * level one paths_of read for all of its nodes, never a statement a node. Text leaves are not descended. */
 typedef struct { lp_idmap *at; lp_vec(lp_vertex) v; lp_vec(size_t) first, count; } FoTree;
@@ -177,7 +167,8 @@ static void fo_collect_claims(const FoTree *tree, const lp_vertex *roots, size_t
     lp_vec(Pending) pending = {0};
     for (size_t i=count; i-- > 0;) {
         Pending next = {roots[i].id, roots[i].said};
-        if (fo_role(next.role)) lp_push(&pending,next);
+        if (fo_role(next.role))
+            for (uint32_t run=roots[i].run ? roots[i].run : 1; run; run--) lp_push(&pending,next);
     }
     while (pending.n) {
         Pending current = pending.v[--pending.n];
@@ -194,9 +185,47 @@ static void fo_collect_claims(const FoTree *tree, const lp_vertex *roots, size_t
     }
     lp_vec_free(&pending);
 }
-/* A file's recorded text: every part but the OS's record and what is said of it (a claim, a record that is one claim);
+/* file_close puts the retained syntax under the metadata child. Its sibling
+ * is the recipe's product and can omit separators, project comments and add
+ * typed claims. Read the metadata and tags in two shared frontiers. */
+static lp_idmap *fo_syntax(const FoTree *tree, Reader *rd, const lp_id *files, size_t count) {
+    lp_id packaging;
+    lp_text_id(TX, "packaging", 9, &packaging);
+    lp_idmap *by_file = lp_idmap_sized(sizeof(lp_id));
+    Ids meta = {0}, tags = {0}, owners = {0}, syntax = {0};
+    for (size_t i=0; i<count; i++) {
+        size_t n;
+        const lp_vertex *v = fo_tree_get(tree, files+i, &n);
+        if (n && v[0].said == LP_SAID_METADATA) {
+            lp_push(&meta, v[0].id);
+            lp_push(&owners, files[i]);
+        }
+    }
+    reader_prefetch_direct(rd, meta.v, meta.n);
+    for (size_t i=0; i<meta.n; i++) {
+        lp_id pair[2];
+        if (reader_parts(rd, meta.v+i, pair, 2) == 2) {
+            owners.v[tags.n] = owners.v[i];
+            lp_push(&tags, pair[1]);
+        }
+    }
+    reader_prefetch_direct(rd, tags.v, tags.n);
+    for (size_t i=0; i<tags.n; i++) {
+        lp_id pair[3];
+        if (reader_parts(rd, tags.v+i, pair, 3) == 2 && lp_id_eq(&pair[0], &packaging)) {
+            *(lp_id *)lp_idmap_get(by_file, owners.v+i, NULL) = pair[1];
+            lp_push(&syntax, pair[1]);
+        }
+    }
+    reader_prefetch(rd, syntax.v, syntax.n, 0);
+    lp_vec_free(&syntax); lp_vec_free(&owners); lp_vec_free(&tags); lp_vec_free(&meta);
+    return by_file;
+}
+
+/* A file without retained packaging: every part but the OS's record and what is said of it (a claim, a record that is one claim);
  * a record of claims is content, its claims read as nothing. Its parts are read together. */
-static char *fo_tree_text(const FoTree *tree, Reader *rd, const lp_id *file, size_t *tnp) {
+static char *fo_tree_text(const FoTree *tree, Reader *rd, const lp_id *file, const lp_id *syntax, size_t *tnp) {
+    if (syntax) return reader_full_text(rd, syntax, tnp);
     size_t nv;
     const lp_vertex *fv = fo_tree_get(tree, file, &nv);
     lp_vec(lp_id) parts = { 0 };
@@ -220,8 +249,14 @@ static char *fo_tree_text(const FoTree *tree, Reader *rd, const lp_id *file, siz
     text[0] = 0;
     for (size_t v = 0; v < parts.n; v++)
         for (uint32_t k = 0; k < runs.v[v]; k++) {
-            char *t = reader_text(rd, &parts.v[v], (size_t)8 << 20);
-            size_t l = strlen(t);
+            size_t l;
+            char *t = reader_full_text(rd, &parts.v[v], &l);
+            if (!t) {
+                free(text);
+                lp_vec_free(&parts); lp_vec_free(&runs);
+                *tnp = 0;
+                return NULL;
+            }
             if (tn + l + 1 > tcap) { while (tn + l + 1 > tcap) tcap *= 2; text = realloc(text, tcap); }
             memcpy(text + tn, t, l + 1);
             tn += l;
@@ -233,71 +268,177 @@ static char *fo_tree_text(const FoTree *tree, Reader *rd, const lp_id *file, siz
     return text;
 }
 char *fo_text(PGconn *pg, Reader *rd, const lp_id *file, size_t *tnp) {
-    FoTree tree;
-    fo_tree(pg, file, &tree);
-    char *text = fo_tree_text(&tree, rd, file, tnp);
-    fo_tree_free(&tree);
+    char *text;
+    fo_texts(pg, rd, file, 1, &text, tnp);
     return text;
 }
 /* Several files' recorded texts from one walk of their trees: texts[i] (malloc'd) and lens[i] for files[i]. */
 void fo_texts(PGconn *pg, Reader *rd, const lp_id *files, size_t n, char **texts, size_t *lens) {
     FoTree tree;
     fo_trees(pg, files, n, &tree);
-    for (size_t i = 0; i < n; i++) texts[i] = fo_tree_text(&tree, rd, &files[i], &lens[i]);
+    lp_idmap *syntax = fo_syntax(&tree, rd, files, n);
+    for (size_t i = 0; i < n; i++)
+        texts[i] = fo_tree_text(&tree, rd, &files[i], lp_idmap_lookup(syntax, files+i), &lens[i]);
+    lp_idmap_free(syntax);
     fo_tree_free(&tree);
 }
-/* One file's outline: its recorded text (every part but the OS's record and what is said of the file) and the claims
- * [kind, name] said of it, in the file's order, each at the first line at or after the one before it where its name
- * stands as a word in that text (line 0: it does not). file_outline answers it; code_callers and code_callees read it. */
-typedef struct { lp_id kind, name, source; } CodeDeclaration;
-/* Read the recipe's typed declaration from the persisted semantic claim. */
-static int code_declaration(Reader *rd, const lp_id *claim, CodeDeclaration *out) {
-    lp_id parts[4], subject[3];
-    if (reader_parts(rd, claim, parts, 4) != 3) return 0;
-    char *relation = reader_text(rd, &parts[1], 80);
-    int declaration = !strcmp(relation, "declared identifier");
-    free(relation);
-    if (!declaration || reader_parts(rd, &parts[0], subject, 3) != 2) return 0;
-    *out = (CodeDeclaration){subject[0], parts[2], subject[1]};
-    return 1;
+/* Traverse ordered occurrences, including runs, in the reader's already
+ * realized syntax. A mention of a name in an earlier comment or proof is
+ * never evidence of the declaration's location. */
+static int fo_positions(Reader *rd, const lp_id *syntax, FoDecl *decl, size_t count,
+                        const char *text, size_t length) {
+    if (!count) return 1;
+    lp_idmap *heads = lp_idmap_sized(sizeof(size_t));
+    size_t *next = malloc(count * sizeof *next);
+    for (size_t i=count; i-- > 0;) {
+        bool fresh;
+        size_t *head = lp_idmap_get(heads, &decl[i].syntax, &fresh);
+        next[i] = fresh ? SIZE_MAX : *head;
+        *head = i;
+    }
+    Ids pending = {0};
+    lp_vec(size_t) active = {0};
+    lp_push(&pending, *syntax);
+    size_t at = 0, line = 1;
+    int ok = 1;
+    while (pending.n) {
+        lp_id id = pending.v[--pending.n];
+        while (active.n) {
+            FoDecl *d = decl + active.v[active.n-1];
+            if (at < d->start + d->length) break;
+            active.n--;
+        }
+        size_t *head = lp_idmap_lookup(heads, &id);
+        if (head && *head != SIZE_MAX) {
+            FoDecl *d = decl + *head;
+            if (d->length > length-at || memcmp(text+at,d->source,d->length)) { ok=0; break; }
+            d->start = at;
+            d->line = line;
+            lp_push(&active, *head);
+            *head = next[*head];
+        }
+        if (active.n) {
+            FoDecl *d = decl + active.v[active.n-1];
+            if (d->name_at == SIZE_MAX && lp_id_eq(&id, &d->identifier)) {
+                d->name_at = at;
+                d->line = line;
+            }
+        }
+        /* Advance over the already-realized text. Runs were expanded by
+         * reader_parts. Only a Unicode leaf advances the byte position. */
+        int64_t leaf = lp_tier0_codepoint(T0, &id);
+        if (leaf >= 0) {
+            uint32_t cp;
+            if (!lp_utf8_next((const uint8_t *)text, length, &at, &cp) || cp != leaf) { ok=0; break; }
+            if (cp == '\n') line++;
+            continue;
+        }
+        size_t n = reader_parts(rd, &id, NULL, 0);
+        if (!n || n > SIZE_MAX-pending.n) { ok=0; break; }
+        lp_vec_reserve(&pending, pending.n+n);
+        lp_id *children = pending.v+pending.n;
+        reader_parts(rd, &id, children, n);
+        for (size_t k=0; k<n/2; k++) {
+            lp_id tmp = children[k];
+            children[k] = children[n-1-k];
+            children[n-1-k] = tmp;
+        }
+        pending.n += n;
+    }
+    lp_vec_free(&pending);
+    lp_vec_free(&active);
+    lp_idmap_free(heads);
+    free(next);
+    return ok && at == length;
 }
 void fo_free(FoDecl *d, size_t n) {
     for (size_t k = 0; k < n; k++) { free(d[k].kind); free(d[k].name); free(d[k].source); }
     free(d);
 }
-size_t fo_outline(PGconn *pg, Reader *rd, const lp_id *file, FoDecl **declp, char **textp, size_t *tnp) {
+static size_t fo_read(PGconn *pg, Reader *rd, const lp_id *file, FoDecl **declp, char **textp, size_t *tnp,
+                      lp_idmap *relations, lp_buf *readings) {
     FoTree tree;
     fo_tree(pg, file, &tree);
     size_t tn = 0, nv;
-    char *text = fo_tree_text(&tree, rd, file, &tn);
+    lp_idmap *roots = fo_syntax(&tree, rd, file, 1);
+    const lp_id *syntax = lp_idmap_lookup(roots, file);
+    char *text = fo_tree_text(&tree, rd, file, syntax, &tn);
     const lp_vertex *fv = fo_tree_get(&tree, file, &nv);
     FoClaims claims = { 0 };
     fo_collect_claims(&tree, fv, nv, &claims);
     fo_tree_free(&tree);
-    FoDecl *dl = NULL;
-    size_t nd = 0, at = 0, line = 1;
+    FoDecl *dl = calloc(claims.n ? claims.n : 1, sizeof *dl);
+    size_t nd = 0;
+    lp_id declared;
+    lp_text_id(TX, "declared identifier", strlen("declared identifier"), &declared);
+    reader_prefetch_direct(rd, claims.v, claims.n);
+    Ids subjects = {0}, labels = {0};
     for (size_t k = 0; k < claims.n; k++) {
-        CodeDeclaration declaration;
-        if (!code_declaration(rd, &claims.v[k], &declaration)) continue;
-        char *kind = reader_text(rd, &declaration.kind, 120), *name = reader_text(rd, &declaration.name, 400);
-        size_t nl = strlen(name), found = 0, fl = 0;
-        for (size_t p = at, ln = line; nl && p + nl <= tn; p++) {
-            if (p > at && text[p - 1] == '\n') ln++;
-            if (!memcmp(text + p, name, nl) && (p == 0 || !fo_word(text[p - 1])) && !fo_word(text[p + nl])) { found = p + 1; fl = ln; break; }
-        }
-        dl = realloc(dl, (nd + 1) * sizeof *dl);
-        char *source = reader_text(rd, &declaration.source, (size_t)8 << 20);
-        size_t length = strlen(source);
-        const char *begin = length ? strstr(text + (at < tn ? at : tn), source) : NULL;
-        if (!begin && length) begin = strstr(text, source);
-        dl[nd++] = (FoDecl){kind, name, source, found ? fl : 0, begin ? (size_t)(begin-text) : SIZE_MAX, length, found ? found-1 : SIZE_MAX};
-        if (found) { at = found - 1; line = fl; }
+        lp_id parts[4];
+        if (reader_parts(rd, claims.v+k, parts, 4) != 3) continue;
+        if (lp_id_eq(parts+1, &declared)) lp_push(&subjects,parts[0]);
+        if (relations && lp_idmap_find(relations, parts+1) >= 0) lp_push(&labels,parts[2]);
     }
+    reader_prefetch_direct(rd, subjects.v, subjects.n);
+    reader_prefetch(rd, labels.v, labels.n, 0);
+    lp_vec_free(&subjects); lp_vec_free(&labels);
+    for (size_t k = 0; k < claims.n; k++) {
+        lp_id parts[4], subject[3];
+        if (reader_parts(rd, claims.v+k, parts, 4) != 3) continue;
+        if (relations && lp_idmap_find(relations, parts+1) >= 0) {
+            size_t length;
+            char *value = reader_full_text(rd, parts+2, &length);
+            if (!value) { free(text); text=NULL; break; }
+            char *label = reader_text(rd, parts+1, 0);
+            if (readings->n) lp_buf_byte(readings, ',');
+            lp_buf_fmt(readings, "{\"occurrence\":%zu,\"claim\":", k+1);
+            lp_json_id(readings, claims.v+k);
+            lp_buf_cstr(readings, ",\"subject\":"); lp_json_id(readings, parts);
+            lp_buf_cstr(readings, ",\"predicate\":"); lp_json_id(readings, parts+1);
+            lp_buf_cstr(readings, ",\"relation\":"); lp_json_cstr(readings, label);
+            lp_buf_cstr(readings, ",\"object\":"); lp_json_id(readings, parts+2);
+            lp_buf_cstr(readings, ",\"value\":"); lp_json_str(readings, value, length);
+            lp_buf_byte(readings, '}');
+            free(label); free(value);
+        }
+        if (!lp_id_eq(parts+1, &declared) || reader_parts(rd, parts, subject, 3) != 2) continue;
+        FoDecl *d = &dl[nd++];
+        d->subject = parts[0]; d->claim = claims.v[k]; d->syntax = subject[1]; d->identifier = parts[2];
+        d->kind = reader_text(rd, subject, 0); d->name = reader_text(rd, parts+2, 0);
+        d->source = reader_full_text(rd, subject+1, &d->length);
+        d->start = d->name_at = SIZE_MAX;
+        if (!d->source) { free(text); text=NULL; break; }
+    }
+    if (text && syntax && !fo_positions(rd, syntax, dl, nd, text, tn)) { free(text); text=NULL; }
+    if (text && !syntax) {
+        /* Unwrapped code recipes retain their source as content. Only
+         * locate a name inside its complete recorded declaration. */
+        size_t at = 0;
+        for (size_t i=0; i<nd; i++) {
+            FoDecl *d = dl+i;
+            const char *begin = d->length ? strstr(text+at, d->source) : NULL;
+            if (!begin) continue;
+            d->start = (size_t)(begin-text);
+            const char *name = NULL;
+            size_t nl = strlen(d->name);
+            for (size_t p=0; nl && p+nl<=d->length; p++)
+                if (!memcmp(d->source+p,d->name,nl) && (!p || !fo_word(d->source[p-1])) &&
+                    !fo_word(d->source[p+nl])) { name = d->source+p; break; }
+            if (name) d->name_at = d->start + (size_t)(name-d->source);
+            d->line = cw_lines(text, name ? d->name_at : d->start);
+            at = d->start + 1;
+        }
+    }
+    lp_idmap_free(roots);
     lp_vec_free(&claims);
+    if (!text) { fo_free(dl, nd); nd = tn = 0; dl=NULL; }
     *declp = dl;
     *textp = text;
     *tnp = tn;
     return nd;
+}
+size_t fo_outline(PGconn *pg, Reader *rd, const lp_id *file, FoDecl **declp, char **textp, size_t *tnp) {
+    return fo_read(pg, rd, file, declp, textp, tnp, NULL, NULL);
 }
 /* Declaration spans come from recorded grammar captures, not a second parser.
  * Select the smallest declaration that contains a recorded textual position. */
@@ -310,14 +451,42 @@ long fo_holder(const FoDecl *declarations, size_t count, size_t position) {
     }
     return best;
 }
+/* Predicate selection uses the same text IDs as the recipe. Unknown
+ * predicates select zero readings. A malformed list cannot widen scope. */
+static int outline_relations(const char *body, lp_idmap **out) {
+    lp_json *j = lp_json_parse_prefix(body, strlen(body), NULL);
+    uint32_t list = lp_json_get(j, LP_JSON_ROOT, "relations");
+    int ok = 1;
+    if (list != LP_JSON_NONE) {
+        ok = lp_json_kind(j,list) == LP_JSON_ARRAY && lp_json_count(j,list) > 0;
+        *out = lp_idmap_new();
+        for (uint32_t i=0; ok && i<lp_json_count(j,list); i++) {
+            size_t n = 0;
+            const char *s = lp_json_string(j, lp_json_item(j,list,i), &n);
+            lp_id predicate;
+            ok = s && n && !memchr(s,0,n) && lp_text_id(TX,s,n,&predicate);
+            if (ok) lp_idmap_put(*out,&predicate,NULL);
+        }
+    }
+    lp_json_free(j);
+    return ok;
+}
 void on_file_outline(int c, const char *body) {
     char want[2048] = "", fid[64] = "";
     api_jstr(body, "path", want, sizeof want);
     api_jstr(body, "file", fid, sizeof fid);
     if (!want[0] && !fid[0]) { api_http(c, 400, "{\"error\":\"path or file\"}"); return; }
     if (want[0] && fid[0]) { api_http(c, 400, "{\"error\":\"supply either path or file, not both\"}"); return; }
+    if (fid[0] && !api_valid_id(fid)) { api_http(c, 400, "{\"error\":\"file is a 32-digit ID\"}"); return; }
+    lp_idmap *relations = NULL;
+    if (!outline_relations(body, &relations)) {
+        lp_idmap_free(relations);
+        api_http(c, 400, "{\"error\":\"relations must be a nonempty array of nonempty predicate names\"}");
+        return;
+    }
     PGconn *pg = api_db();
     if (!pg) {
+        lp_idmap_free(relations);
         api_reply_error(c, 503, "database", api_db_error());
         return;
     }
@@ -326,14 +495,16 @@ void on_file_outline(int c, const char *body) {
     lp_vec(lp_id) files = { 0 };
     if (fid[0]) {
         lp_id f;
-        if (!fo_hex(fid, &f)) { reader_free(rd); api_http(c, 400, "{\"error\":\"file is a 32-digit ID\"}"); return; }
-        lp_push(&files, f);
+        lp_id_unhex(fid, &f);
+        char *path = api_cw_file_name(rd, &f);
+        if (*path) lp_push(&files, f);
+        free(path);
     } else {
         const char *base = strrchr(want, '/');
         base = base ? base + 1 : want;
         lp_ref trunk, parts[256];
         size_t np = 0;
-        if (!*base || !api_name_entity(base, &trunk, parts, 256, &np)) { reader_free(rd); api_http(c, 400, "{\"error\":\"path\"}"); return; }
+        if (!*base || !api_name_entity(base, &trunk, parts, 256, &np)) { lp_idmap_free(relations); reader_free(rd); api_http(c, 400, "{\"error\":\"path\"}"); return; }
         /* up from the file's name through the OS's record of it, to the trunks whose first vertex is that record */
         HeldUp up;
         held_up(pg, &trunk.id, 1, HELD_NAME, -1, 20000, &up);
@@ -354,7 +525,14 @@ void on_file_outline(int c, const char *body) {
     for (size_t f = 0; f < files.n && f < 16; f++) {
         FoDecl *dl = NULL;
         char *text = NULL;
-        size_t tn = 0, nd = fo_outline(pg, rd, &files.v[f], &dl, &text, &tn);
+        lp_buf readings = {0};
+        size_t tn = 0, nd = fo_read(pg, rd, &files.v[f], &dl, &text, &tn, relations, &readings);
+        if (!text) {
+            lp_buf_free(&readings); lp_buf_free(&out); lp_idmap_free(relations);
+            lp_vec_free(&files); reader_free(rd);
+            api_http(c, 422, "{\"error\":\"source or reading could not be realized completely\"}");
+            return;
+        }
         char *path = api_cw_file_name(rd, &files.v[f]), fh[33];
         api_hex_id(&files.v[f], fh);
         lp_buf_fmt(&out, "%s{\"path\":", f ? "," : "");
@@ -366,10 +544,21 @@ void on_file_outline(int c, const char *body) {
             lp_json_str(&out, dl[k].kind, strlen(dl[k].kind));
             lp_buf_cstr(&out, ",\"name\":");
             lp_json_str(&out, dl[k].name, strlen(dl[k].name));
+            lp_buf_cstr(&out, ",\"claim\":"); lp_json_id(&out, &dl[k].claim);
+            lp_buf_cstr(&out, ",\"subject\":"); lp_json_id(&out, &dl[k].subject);
+            lp_buf_cstr(&out, ",\"syntax\":"); lp_json_id(&out, &dl[k].syntax);
+            if (dl[k].start != SIZE_MAX)
+                lp_buf_fmt(&out, ",\"byte_start\":%zu,\"byte_end\":%zu", dl[k].start, dl[k].start+dl[k].length);
             if (dl[k].line) lp_buf_fmt(&out, ",\"line\":%zu", dl[k].line);
             lp_buf_byte(&out, '}');
         }
         lp_buf_byte(&out, ']');
+        if (relations) {
+            lp_buf_cstr(&out, ",\"readings\":[");
+            if (readings.n) lp_buf_put(&out, readings.b, readings.n);
+            lp_buf_byte(&out, ']');
+        }
+        lp_buf_free(&readings);
         if (api_jbool(body, "include_text", 0)) {
             lp_buf_cstr(&out, ",\"text\":");
             lp_json_str(&out, text, strlen(text));
@@ -378,7 +567,8 @@ void on_file_outline(int c, const char *body) {
         fo_free(dl, nd);
         free(text);
     }
-    lp_buf_fmt(&out, "],\"ms\":%.3f}", (double)(os_monotonic_ns() - t0) / 1e6);
+    lp_buf_fmt(&out, "],\"truncated\":%s,\"ms\":%.3f}", files.n > 16 ? "true" : "false", (double)(os_monotonic_ns() - t0) / 1e6);
+    lp_idmap_free(relations);
     lp_vec_free(&files);
     reader_free(rd);
     api_reply_buf(c, 200, &out);
