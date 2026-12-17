@@ -200,8 +200,8 @@ static void games_load_range(PGconn *pg, Load *L, size_t begin, size_t end, int 
     for (size_t i = begin; i < end; i++) {
         const Verts *v = path_at(&p, &L->g[i].rec);
         if (!v) continue;
-        if (v->n >= 2 && v->said[0] == LP_SAID_TUPLE) lp_push(&q, v->id[0]);
-        if (v->n >= 2 && v->said[1] == LP_SAID_TUPLE) lp_push(&q, v->id[1]);
+        if (v->n >= 2 && (v->said[0] == LP_SAID_TUPLE || v->said[0] == LP_SAID_METADATA)) lp_push(&q, v->id[0]);
+        if (v->n >= 2 && (v->said[1] == LP_SAID_TUPLE || v->said[1] == LP_SAID_METADATA)) lp_push(&q, v->id[1]);
     }
     paths_add_ids(pg, q.v, q.n, &p); q.n = 0;
 
@@ -209,8 +209,8 @@ static void games_load_range(PGconn *pg, Load *L, size_t begin, size_t end, int 
         Game *g = &L->g[i];
         const Verts *v = path_at(&p, &g->rec);
         if (!v) { g->line = g->rec; g->has_line = 1; g->replays = 1; continue; }
-        const Verts *m0 = v->n == 2 && v->said[0] == LP_SAID_TUPLE ? path_at(&p, &v->id[0]) : NULL;
-        const Verts *m1 = v->n >= 2 && v->n <= 4 && v->said[1] == LP_SAID_TUPLE ? path_at(&p, &v->id[1]) : NULL;
+        const Verts *m0 = v->n == 2 && (v->said[0] == LP_SAID_TUPLE || v->said[0] == LP_SAID_METADATA) ? path_at(&p, &v->id[0]) : NULL;
+        const Verts *m1 = v->n >= 2 && v->n <= 4 && (v->said[1] == LP_SAID_TUPLE || v->said[1] == LP_SAID_METADATA) ? path_at(&p, &v->id[1]) : NULL;
         if (is_meta_verts(m0)) {
             g->meta = v->id[0]; g->has_meta = 1; g->replays = 0;
         } else if (is_meta_verts(m1)) {
@@ -380,26 +380,52 @@ static void fen_full(const Bd *b, int half, int full, char *out){
     snprintf(out + n, LP_CHESS_FEN + 24 - n, " %d %d", half, full);
 }
 
-/* Decode non-standard start board P0 directly from its canonical [board, side, castling, ep, ...] DAG node.
+/* Decode non-standard start board P0 from either flat [ps_0..ps_{k-1}, side, castling, ep, ...]
+ * or legacy 4-child [board, side, castling, ep, ...] DAG node.
  * NOTE: paths_add_ids reallocates p->v, so copy IDs out before adding new paths and re-resolve Verts* afterward. */
 static int decode_position_db(PGconn *pg, Reader *rd, const lp_id *pos_id, const LpChessLaw *law, Bd *b){
     Paths p; paths_init(&p);
     paths_add_ids(pg, pos_id, 1, &p);
     const Verts *k = path_at(&p, pos_id);
-    if (!k || k->n < 4 || k->n > 7) { paths_free(&p); return 0; }
-    int64_t side = lp_tier0_codepoint(T0, &k->id[1]);
-    if (side != 'w' && side != 'b') { paths_free(&p); return 0; }
+    if (!k || k->n < 4 || k->n > 70) { paths_free(&p); return 0; }
     size_t k_n = k->n;
-    lp_id k_ids[7]; memcpy(k_ids, k->id, sizeof(lp_id) * k_n);
-    lp_id lvl1[3] = { k_ids[0], k_ids[2], k_ids[3] };
-    paths_add_ids(pg, lvl1, 3, &p);
-    const Verts *ps = path_at(&p, &k_ids[0]);
-    if (!ps || ps->n < 2) { paths_free(&p); return 0; }
-    size_t ps_n = ps->n;
-    lp_id *ps_ids = malloc(sizeof(lp_id) * ps_n);
-    if (!ps_ids) { paths_free(&p); return 0; }
-    memcpy(ps_ids, ps->id, sizeof(lp_id) * ps_n);
-    paths_add_ids(pg, ps_ids, ps_n, &p);
+    lp_id k_ids[70]; memcpy(k_ids, k->id, sizeof(lp_id) * k_n);
+    size_t si = k_n; int64_t side = -1;
+    for (size_t i = 1; i + 2 < k_n; i++) {
+        int64_t cp = lp_tier0_codepoint(T0, &k_ids[i]);
+        if (cp == 'w' || cp == 'b') { si = i; side = cp; break; }
+    }
+    if (si == k_n || si + 3 > k_n || k_n > si + 6) { paths_free(&p); return 0; }
+
+    lp_id *ps_ids = NULL; size_t ps_n = 0;
+    if (si == 1) {
+        lp_id lvl1[3] = { k_ids[0], k_ids[2], k_ids[3] };
+        paths_add_ids(pg, lvl1, 3, &p);
+        const Verts *b0 = path_at(&p, &k_ids[0]);
+        if (!b0 || b0->n < 2) { paths_free(&p); return 0; }
+        /* Legacy 4-child board node vs flat single-piece position */
+        if (b0->n == 2 && lp_tier0_codepoint(T0, &b0->id[0]) >= 0) {
+            ps_n = 1;
+            ps_ids = malloc(sizeof(lp_id));
+            if (!ps_ids) { paths_free(&p); return 0; }
+            ps_ids[0] = k_ids[0];
+        } else {
+            ps_n = b0->n;
+            ps_ids = malloc(sizeof(lp_id) * ps_n);
+            if (!ps_ids) { paths_free(&p); return 0; }
+            memcpy(ps_ids, b0->id, sizeof(lp_id) * ps_n);
+            paths_add_ids(pg, ps_ids, ps_n, &p);
+        }
+    } else {
+        ps_n = si;
+        ps_ids = malloc(sizeof(lp_id) * ps_n);
+        if (!ps_ids) { paths_free(&p); return 0; }
+        memcpy(ps_ids, k_ids, sizeof(lp_id) * ps_n);
+        lp_id tail[2] = { k_ids[si + 1], k_ids[si + 2] };
+        paths_add_ids(pg, ps_ids, ps_n, &p);
+        paths_add_ids(pg, tail, 2, &p);
+    }
+
     lp_vec(lp_id) sqs = { 0 };
     for (size_t i = 0; i < ps_n; i++) {
         const Verts *two = path_at(&p, &ps_ids[i]);
@@ -409,7 +435,7 @@ static int decode_position_db(PGconn *pg, Reader *rd, const lp_id *pos_id, const
     paths_add_ids(pg, sqs.v, sqs.n, &p);
     lp_vec_free(&sqs);
 
-    const Verts *cm = path_at(&p, &k_ids[2]), *epv = path_at(&p, &k_ids[3]);
+    const Verts *cm = path_at(&p, &k_ids[si + 1]), *epv = path_at(&p, &k_ids[si + 2]);
     if (!cm || cm->n != 2) { free(ps_ids); paths_free(&p); return 0; }
 
     memset(b, 0, sizeof *b);
@@ -438,7 +464,7 @@ static int decode_position_db(PGconn *pg, Reader *rd, const lp_id *pos_id, const
         int64_t ef = lp_tier0_codepoint(T0, &epv->id[0]), er = lp_tier0_codepoint(T0, &epv->id[1]);
         if (ef >= 'a' && ef <= 'h' && er >= '1' && er <= '8') b->ep = (int8_t)((ef - 'a') + 8 * (er - '1'));
     }
-    for (size_t i = 4; i < k_n; i++) {
+    for (size_t i = si + 3; i < k_n; i++) {
         char *xt = reader_text(rd, &k_ids[i], 128);
         if (!xt || !*xt) { free(xt); paths_free(&p); return 0; }
         size_t xl = strlen(xt);
