@@ -29,6 +29,12 @@ def main() -> int:
         {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "file_outline", "arguments": {"path": "a.c", "file": "0" * 32}}},
         {"jsonrpc": "2.0", "id": 13, "method": "tools/call", "params": {"name": "file_outline", "arguments": {"file": "0" * 32, "relations": []}}},
         {"jsonrpc": "2.0", "id": 14, "method": "tools/call", "params": {"name": "file_outline", "arguments": {"file": "0" * 32, "relations": ["declared identifier", False]}}},
+        {"jsonrpc": "2.0", "id": 15, "method": "tools/call", "params": {"name": "proof_search", "arguments": {
+            "goal": "True", "witnesses": [f"{i:032x}" for i in range(1, 66)]}}},
+        {"jsonrpc": "2.0", "id": 16, "method": "tools/call", "params": {"name": "proof_search", "arguments": {
+            "goal": "True\0False"}}},
+        {"jsonrpc": "2.0", "id": 17, "method": "tools/call", "params": {"name": "proof_search", "arguments": {
+            "goal": "a" * 2501, "witnesses": ["invalid"]}}},
         {"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "embeddings", "arguments": {"input": ["hello", "world"]}}},
         {"jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": {"name": "embeddings", "arguments": {"input": " ".join(f"w{i}" for i in range(300))}}},
     ]
@@ -68,6 +74,13 @@ def main() -> int:
     for case in (13, 14):
         assert by_id[case]["result"]["isError"] is True
         assert "relations" in by_id[case]["result"]["content"][0]["text"]
+
+    assert tools["proof_search"]["inputSchema"]["properties"]["witnesses"]["maxItems"] == 64
+    # A long valid goal must reach witness validation even with no database.
+    for case, expected in ((15, "at most 64 IDs"), (16, "without NUL"), (17, "invalid witness ID")):
+        result = by_id[case]["result"]
+        assert result["isError"] is True
+        assert expected in json.loads(result["content"][0]["text"])["error"], result
 
     emb = json.loads(by_id[11]["result"]["content"][0]["text"])
     assert by_id[11]["result"]["isError"] is False

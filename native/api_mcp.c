@@ -61,7 +61,7 @@ static const lp_mcp_tool LPM_TOOLS[] = {
       on_math_lookup },
     { "proof_search",
       "Pure-substrate formal proof-state trajectory search across admitted Lean 4 (Mathlib4), Metamath, OpenMath, and Wikidata Math corpora using shared LpTrajField 4D curves, tier0.math crosswalks, GIN containment, 4D GiST KNN4D nomination, and Glicko-2 witness standing. Fail-closed when witnesses is empty.",
-      "{\"type\":\"object\",\"properties\":{\"goal\":{\"type\":\"string\",\"minLength\":1},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":24},\"witnesses\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"goal\"],\"additionalProperties\":false}",
+      "{\"type\":\"object\",\"properties\":{\"goal\":{\"type\":\"string\",\"minLength\":1},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":24},\"witnesses\":{\"type\":\"array\",\"maxItems\":64,\"items\":{\"type\":\"string\"}}},\"required\":[\"goal\"],\"additionalProperties\":false}",
       on_proof_search },
     { "library",
       "Browse stored source and file trunks using their physicality kind role, independently of witness registration. Canonical-ID cursor pagination.",

@@ -78,10 +78,11 @@ void on_proof_search(int c, const char *body) {
         return;
     }
 
-    char goal[2048] = "";
-    if (!lp_json_copy_str(doc, LP_JSON_ROOT, "goal", goal, sizeof goal) || !goal[0]) {
+    size_t goal_len = 0;
+    const char *goal = lp_json_get_str(doc, LP_JSON_ROOT, "goal", &goal_len);
+    if (!goal || !goal_len || memchr(goal, 0, goal_len)) {
         lp_json_free(doc);
-        api_reply_error(c, 400, "goal is required", NULL);
+        api_reply_error(c, 400, "goal must be a nonempty string without NUL", NULL);
         return;
     }
 
@@ -97,7 +98,7 @@ void on_proof_search(int c, const char *body) {
         limit = (int)lv;
     }
 
-    lp_id wits[64];
+    lp_id wits[LP_PROOF_MAX_WITNESSES];
     int nwits = 0, scoped = 0;
     uint32_t w_node = lp_json_get(doc, LP_JSON_ROOT, "witnesses");
     if (w_node != LP_JSON_NONE) {
@@ -108,7 +109,12 @@ void on_proof_search(int c, const char *body) {
         }
         scoped = 1;
         size_t wn = lp_json_count(doc, w_node);
-        for (size_t i = 0; i < wn && nwits < 64; i++) {
+        if (wn > LP_PROOF_MAX_WITNESSES) {
+            lp_json_free(doc);
+            api_reply_error(c, 400, "witnesses may contain at most 64 IDs", NULL);
+            return;
+        }
+        for (size_t i = 0; i < wn; i++) {
             uint32_t el = lp_json_item(doc, w_node, (uint32_t)i);
             size_t slen = 0;
             const char *s = lp_json_string(doc, el, &slen);
@@ -120,18 +126,18 @@ void on_proof_search(int c, const char *body) {
             nwits++;
         }
     }
-    lp_json_free(doc);
-
     PGconn *pg = api_db();
     if (!pg) {
+        lp_json_free(doc);
         api_reply_error(c, 503, "database", api_db_error());
         return;
     }
 
     LpProofResult res;
     int rc = lp_proof_search(pg, goal, wits, nwits, scoped, limit, &res);
+    lp_json_free(doc);
     if (rc != 0) {
-        api_reply_error(c, 400, res.reason[0] ? res.reason : "proof search failed", NULL);
+        api_reply_error(c, rc == 2 ? 400 : 503, rc == 2 ? res.reason : "proof search unavailable", NULL);
         return;
     }
 
