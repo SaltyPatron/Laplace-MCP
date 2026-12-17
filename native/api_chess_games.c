@@ -10,6 +10,7 @@
 #define _GNU_SOURCE
 #include "api_internal.h"
 #include "chess_rules.h"
+#include "chess_search.h"
 
 #define SEARCH_CAP 20000
 #define RECORD_BATCH 16384
@@ -370,15 +371,9 @@ typedef struct { char san[16], uci[8], fen[LP_CHESS_FEN + 24]; lp_id position; i
 typedef struct { Ply *p; size_t n; char start[LP_CHESS_FEN + 24]; int complete, custom_start; } Replay;
 
 static void uci_of(const Bd *b, const Mv *m, int c960, char *out){
-    int to = m->to;
-    if (m->drop) { snprintf(out, 8, "%c@%c%c", "?PNBRQK"[m->drop], 'a' + (m->to & 7), '1' + (m->to >> 3)); return; }
-    if (m->castle && !c960) to = (m->to & 7) > (m->from & 7) ? (m->from & ~7) + 6 : (m->from & ~7) + 2;
-    char *o = out;
-    *o++ = (char)('a' + (m->from & 7)); *o++ = (char)('1' + (m->from >> 3));
-    *o++ = (char)('a' + (to & 7));     *o++ = (char)('1' + (to >> 3));
-    if (m->promo) *o++ = ".pnbrqk"[m->promo];
-    *o = 0;
-    (void)b;
+    Bd tmp = *b;
+    tmp.c960 = (uint8_t)(c960 != 0);
+    lp_chess_move_uci(m, &tmp, out);
 }
 static void fen_full(const Bd *b, int half, int full, char *out){
     size_t n = lp_chess_fen_of(b, out);
@@ -1223,7 +1218,7 @@ void on_chess_players(int c, const char *body){
     (void)api_jstr(body, "search", search, sizeof search);
     if (*search) {
         lp_id sid;
-        if (!lp_text_id(TX, search, strlen(search), &sid)) { api_http(c, 200, "{\"error\":\"search: no text\"}"); return; }
+        if (!lp_text_id(TX, search, strlen(search), &sid)) { api_http(c, 400, "{\"error\":\"search: no text\"}"); return; }
     }
     PGconn *pg = api_db(); if (!pg) { unavailable(c); return; }
 
@@ -1262,9 +1257,9 @@ void on_chess_player(int c, const char *body){
     char name[512]; int limit = 25, offset = 0, opponents = 25;
     api_jint(body, "limit", &limit); api_jint(body, "offset", &offset); api_jint(body, "opponents", &opponents);
     limit = clamp_int(limit, 1, PAGE_MAX); offset = clamp_int(offset, 0, 1 << 30); opponents = clamp_int(opponents, 0, PAGE_MAX);
-    if (!api_jstr(body, "name", name, sizeof name) || !*name) { api_http(c, 200, "{\"error\":\"name: as a White or Black tag writes it\"}"); return; }
+    if (!api_jstr(body, "name", name, sizeof name) || !*name) { api_http(c, 400, "{\"error\":\"name: as a White or Black tag writes it\"}"); return; }
     if (!fide_ready()) { api_http(c, 500, "{\"error\":\"tier0\"}"); return; }
-    lp_id value; if (!lp_text_id(TX, name, strlen(name), &value)) { api_http(c, 200, "{\"error\":\"name: no text\"}"); return; }
+    lp_id value; if (!lp_text_id(TX, name, strlen(name), &value)) { api_http(c, 400, "{\"error\":\"name: no text\"}"); return; }
     PGconn *pg = api_db(); if (!pg) { unavailable(c); return; }
 
     Load L = { 0 }; L.rd = reader_new(pg);
@@ -1540,7 +1535,7 @@ void on_chess_games(int c, const char *body){
     char witness[256]; int limit = 25, offset = 0;
     api_jint(body, "limit", &limit); api_jint(body, "offset", &offset);
     limit = clamp_int(limit, 1, PAGE_MAX); offset = clamp_int(offset, 0, 1 << 30);
-    if (!api_jstr(body, "witness", witness, sizeof witness) || !*witness) { api_http(c, 200, "{\"error\":\"witness: a source's witness, as its recipe names it\"}"); return; }
+    if (!api_jstr(body, "witness", witness, sizeof witness) || !*witness) { api_http(c, 400, "{\"error\":\"witness: a source's witness, as its recipe names it\"}"); return; }
     if (!fide_ready()) { api_http(c, 500, "{\"error\":\"tier0\"}"); return; }
     PGconn *pg = api_db(); if (!pg) { unavailable(c); return; }
 
@@ -1589,11 +1584,11 @@ static void emit_tag_id(lp_buf *o, Reader *rd, int *first, const char *name, con
 /* POST /v1/chess_game {id} */
 void on_chess_game(int c, const char *body){
     char hexin[64];
-    if (!api_jstr(body, "id", hexin, sizeof hexin) || !api_valid_id(hexin)) { api_http(c, 200, "{\"error\":\"id: a record's ID\"}"); return; }
+    if (!api_jstr(body, "id", hexin, sizeof hexin) || !api_valid_id(hexin)) { api_http(c, 400, "{\"error\":\"id: a record's ID\"}"); return; }
     if (!fide_ready()) { api_http(c, 500, "{\"error\":\"tier0\"}"); return; }
     PGconn *pg = api_db(); if (!pg) { unavailable(c); return; }
     lp_id id; lp_id_unhex(hexin, &id);
-    { int nh = 0; Hold *h = paths_of(pg, &id, 1, &nh); holds_free(h, nh); if (!nh) { api_http(c, 200, "{\"error\":\"id: no record\"}"); return; } }
+    { int nh = 0; Hold *h = paths_of(pg, &id, 1, &nh); holds_free(h, nh); if (!nh) { api_http(c, 404, "{\"error\":\"id: no record\"}"); return; } }
 
     Load L = { 0 }; L.rd = reader_new(pg);
     Game *g = game_add(&L, &id);

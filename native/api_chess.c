@@ -206,7 +206,7 @@ static void db_unavailable(int c){
  * no position answers {error} (the web host's 400). */
 void on_chess_position(int c, const char *body){
     char fen[256]; lp_id position;
-    if (!api_jstr(body, "fen", fen, sizeof fen) || !lp_chess_fen_position(fen, strlen(fen), &position)) { api_reply_error(c, 200, "fen: no position", NULL); return; }
+    if (!api_jstr(body, "fen", fen, sizeof fen) || !lp_chess_fen_position(fen, strlen(fen), &position)) { api_reply_error(c, 400, "fen: no position", NULL); return; }
     PGconn *pg = api_db(); if (!pg) { db_unavailable(c); return; }
     Book b; if (!book_read(pg, &position, 1, 1, NULL, &b)) { book_free(&b); api_reply_error(c, 500, "tier0", NULL); return; }
     long raw_claims = holds_count(pg, &position, 1, 1);
@@ -302,9 +302,9 @@ void on_chess_game_openings(int c, const char *body){
     size_t n = 0; int recorded = 0;
     if (api_jstr(body, "pgn", pgn, cap)) n = game_positions(pg, pgn, NULL, positions, &line);
     else if (api_jstr(body, "line", idtext, sizeof idtext) && api_valid_id(idtext)) { lp_id_unhex(idtext, &line_id); n = game_positions(pg, NULL, &line_id, positions, &line); recorded = 1; }
-    else { free(pgn); free(positions); api_reply_error(c, 200, "pgn, line or pgns", NULL); return; }
+    else { free(pgn); free(positions); api_reply_error(c, 400, "pgn, line or pgns", NULL); return; }
     free(pgn);
-    if (!n) { free(positions); api_reply_error(c, 200, "the game does not replay, or the line is no recorded line", NULL); return; }
+    if (!n) { free(positions); api_reply_error(c, 400, "the game does not replay, or the line is no recorded line", NULL); return; }
     Book b; if (!book_read(pg, positions, (int)n, 1, recorded ? &line : NULL, &b)) { book_free(&b); free(positions); api_reply_error(c, 500, "tier0", NULL); return; }
     long out = -1; for (size_t i = 1; i < n && out < 0; i++) if (!b.in_book[i]) out = (long)i;     /* the first ply no other recorded line reaches */
     char hex[33]; api_hex_id(&line, hex); lp_buf o = { 0 };
@@ -329,6 +329,9 @@ void on_chess_game_openings(int c, const char *body){
 #define TB_HUB 4096                         /* a position held by more claims is read as a hub: its transitions' standings are not */
 #define TB_LINE 1024
 static const char *const TB_WDL[5] = { "loss", "blessed loss", "draw", "cursed win", "win" };
+static const char *tb_wdl_name(int wdl){
+    return (wdl >= -2 && wdl <= 2) ? TB_WDL[wdl + 2] : "unknown";
+}
 static void emit_recorded(lp_buf *o, lp_idmap *stood, const Hold *h, const lp_id *claim){
     int64_t at = stood ? lp_idmap_find(stood, claim) : -1;
     if (at < 0) { lp_buf_cstr(o, ",\"recorded\":null"); return; }
@@ -342,10 +345,10 @@ static void emit_recorded(lp_buf *o, lp_idmap *stood, const Hold *h, const lp_id
  * distance to zeroing through it); null where the tables do not cover the position (more pieces than they hold,
  * castling rights). claims: how many recorded claims hold the position (-1 its holders are more than a hub's). */
 void on_chess_tablebase(int c, const char *body){
-    char fen[256]; if (!api_jstr(body, "fen", fen, sizeof fen)) { api_reply_error(c, 200, "fen: no position", NULL); return; }
+    char fen[256]; if (!api_jstr(body, "fen", fen, sizeof fen)) { api_reply_error(c, 400, "fen: no position", NULL); return; }
     LpTablebase *tb = lp_tablebase_shared();
     LpTbProbe *p = malloc(sizeof *p); int covered = lp_tablebase_probe_fen(tb, fen, strlen(fen), p);
-    if (covered < 0) { free(p); api_reply_error(c, 200, "fen: no position", NULL); return; }
+    if (covered < 0) { free(p); api_reply_error(c, 400, "fen: no position", NULL); return; }
     LpTbPly *ply = malloc(sizeof(LpTbPly) * TB_LINE); lp_id line_id; char result[8] = ""; int plies = covered ? lp_tablebase_line_fen(tb, fen, strlen(fen), ply, TB_LINE, &line_id, result) : -1;
     /* what the database holds: the claims holding the position and the line's positions before each ply */
     PGconn *pg = api_db(); int nkeys = 1 + (plies > 0 ? plies : 0), nh = 0, *hub = calloc((size_t)nkeys * 2, sizeof(int)); Hold *h = NULL; lp_idmap *stood = NULL; long claims = 0;
@@ -358,11 +361,11 @@ void on_chess_tablebase(int c, const char *body){
         free(keys); }
     char hex[33]; lp_buf o = { 0 }; api_hex_id(&p->position, hex);
     lp_buf_fmt(&o, "{\"position\":\"%s\",\"tables\":%s,\"covered\":%s,", hex, tb ? "true" : "false", covered ? "true" : "false");
-    if (covered) lp_buf_fmt(&o, "\"wdl\":\"%s\",\"dtz\":%d", TB_WDL[p->wdl + 2], p->dtz); else lp_buf_cstr(&o, "\"wdl\":null,\"dtz\":null");
+    if (covered) lp_buf_fmt(&o, "\"wdl\":\"%s\",\"dtz\":%d", tb_wdl_name(p->wdl), p->dtz); else lp_buf_cstr(&o, "\"wdl\":null,\"dtz\":null");
     lp_buf_cstr(&o, ",\"moves\":[");
     for (int i = 0; i < p->nmoves; i++) { const LpTbMove *m = &p->move[i]; char ph[33], ch[33]; api_hex_id(&m->position, ph); api_hex_id(&m->claim, ch);
         lp_buf_fmt(&o, "%s{\"san\":\"%s\",\"uci\":\"%s\",\"position\":\"%s\",\"claim\":\"%s\",", i ? "," : "", m->san, m->uci, ph, ch);
-        if (covered) lp_buf_fmt(&o, "\"wdl\":\"%s\",\"dtz\":%d,\"value\":%d,\"zeroing\":%s,\"mate\":%s", TB_WDL[m->wdl + 2], m->dtz, m->value, m->zeroing ? "true" : "false", m->mate ? "true" : "false");
+        if (covered) lp_buf_fmt(&o, "\"wdl\":\"%s\",\"dtz\":%d,\"value\":%d,\"zeroing\":%s,\"mate\":%s", tb_wdl_name(m->wdl), m->dtz, m->value, m->zeroing ? "true" : "false", m->mate ? "true" : "false");
         else lp_buf_cstr(&o, "\"wdl\":null,\"dtz\":null,\"value\":null,\"zeroing\":null,\"mate\":null");
         emit_recorded(&o, stood, h, &m->claim); lp_buf_byte(&o, '}'); }
     lp_buf_cstr(&o, "],\"line\":");
@@ -384,6 +387,20 @@ void on_chess_play(int c, const char *body){
         if (doc) lp_json_free(doc);
         api_reply_error(c, 400, "invalid JSON object", NULL);
         return;
+    }
+
+    /* Reject unknown properties (additionalProperties: false). */
+    uint32_t nkeys = lp_json_count(doc, LP_JSON_ROOT);
+    for (uint32_t ki = 0; ki < nkeys; ki++) {
+        const char *k = lp_json_key(doc, LP_JSON_ROOT, ki);
+        if (!k || (strcmp(k, "fen") != 0 && strcmp(k, "moves") != 0 && strcmp(k, "variant") != 0 &&
+                   strcmp(k, "movetime_ms") != 0 && strcmp(k, "depth") != 0)) {
+            char msg[128];
+            snprintf(msg, sizeof msg, "unknown property: %s", k ? k : "");
+            lp_json_free(doc);
+            api_reply_error(c, 400, msg, NULL);
+            return;
+        }
     }
 
     char fen_in[256] = "";
@@ -428,7 +445,10 @@ void on_chess_play(int c, const char *body){
         lp_chess_board_law_start(&b, law);
     }
 
-    /* Optional moves array (UCI or SAN) applied in order before searching. */
+    /* Optional moves array (UCI or SAN) applied in order before searching; track position hashes for repetition detection. */
+    uint64_t hist_hashes[512];
+    int n_hist = 0;
+    hist_hashes[n_hist++] = lp_chess_board_hash(&b);
     uint32_t mnode = lp_json_get(doc, LP_JSON_ROOT, "moves");
     if (mnode != LP_JSON_NONE) {
         if (lp_json_kind(doc, mnode) != LP_JSON_ARRAY) {
@@ -463,6 +483,7 @@ void on_chess_play(int c, const char *body){
                 return;
             }
             lp_chess_make(&b, &all[idx]);
+            if (n_hist < 512) hist_hashes[n_hist++] = lp_chess_board_hash(&b);
         }
     }
 
@@ -499,7 +520,9 @@ void on_chess_play(int c, const char *body){
     lp_chess_fen_of(&b, cur_fen);
     LpChessSearchResult sr;
     memset(&sr, 0, sizeof sr);
-    int rc = lp_chess_search(pg, cur_fen, variant, NULL, 0, 0, &pol, &sr);
+    int rc = lp_chess_search_with_history(pg, cur_fen, variant, NULL, 0, 0,
+                                          n_hist > 1 ? hist_hashes : NULL, n_hist > 1 ? (n_hist - 1) : 0,
+                                          &pol, &sr);
     if (rc != 0 || !sr.best_uci[0]) {
         api_reply_error(c, 400, "no legal move or search failed", NULL);
         return;

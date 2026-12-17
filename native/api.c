@@ -6,6 +6,8 @@ lp_text *TX;
 const char *ENGINE = LPM_ENGINE_DEFAULT;
 static const lp_highway *VIEW_HIGHWAY;
 const lp_highway *api_view_highway(void) { if (!VIEW_HIGHWAY) VIEW_HIGHWAY = lp_highway_map(NULL); return VIEW_HIGHWAY; }
+static const lp_layout *VIEW_FLAGS;
+const lp_layout *api_flags(void) { if (!VIEW_FLAGS) VIEW_FLAGS = lp_flags_map(NULL); return VIEW_FLAGS; }
 
 enum { DB_POOL_MAX = 16, DB_POOL_DEFAULT = 4 };
 typedef struct {
@@ -53,12 +55,8 @@ void api_hex_id(const lp_id *id, char out[33]) {
 }
 
 int api_valid_id(const char *s) {
-    if (!s || strlen(s) != 32) return 0;
-    for (int i = 0; i < 32; i++) {
-        char c = s[i];
-        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) return 0;
-    }
-    return 1;
+    lp_id tmp;
+    return s && strlen(s) == 32 && lp_id_unhex(s, &tmp);
 }
 
 PGconn *api_db(void) {
@@ -145,7 +143,38 @@ PGconn *api_db(void) {
     return pg;
 }
 
+/* Request-scoped single-parse JSON cache (laplace/json.h): avoids re-parsing the same
+ * request body 65+ times across api_jstr / api_jint / api_jbool calls. */
+static _Thread_local const char *tl_jbody_ptr;
+static _Thread_local size_t      tl_jbody_len;
+static _Thread_local uint64_t    tl_jbody_hash;
+static _Thread_local lp_json    *tl_jdoc;
+
+static void api_jcache_clear(void) {
+    if (tl_jdoc) { lp_json_free(tl_jdoc); tl_jdoc = NULL; }
+    tl_jbody_ptr = NULL;
+    tl_jbody_len = 0;
+    tl_jbody_hash = 0;
+}
+
+static const lp_json *api_jdoc(const char *body) {
+    if (!body) return NULL;
+    size_t len = strlen(body);
+    uint64_t h = lp_hash_bytes(body, len);
+    if (tl_jdoc && tl_jbody_ptr == body && tl_jbody_len == len && tl_jbody_hash == h)
+        return tl_jdoc;
+    api_jcache_clear();
+    tl_jdoc = lp_json_parse_prefix(body, len, NULL);
+    if (tl_jdoc) {
+        tl_jbody_ptr = body;
+        tl_jbody_len = len;
+        tl_jbody_hash = h;
+    }
+    return tl_jdoc;
+}
+
 void api_http(int c, int code, const char *body) {
+    api_jcache_clear();
     api_db_release();
     lp_http_reply(c, code, body);
 }
@@ -158,48 +187,37 @@ const char *api_capture_end(int stdio_mode, int *code_out) {
     return lp_http_capture_end(stdio_mode, code_out);
 }
 
-/* JSON through the one reader and writer (laplace/json.h). */
-static lp_json *api_jdoc(const char *body) {
-    return body ? lp_json_parse_prefix(body, strlen(body), NULL) : NULL;
-}
-
 const char *api_jvalue(const char *body, const char *key) {
-    lp_json *j = api_jdoc(body);
-    const char *value = lp_json_text(j, lp_json_get(j, LP_JSON_ROOT, key), NULL);
-    lp_json_free(j);
-    return value;
+    const lp_json *j = api_jdoc(body);
+    return lp_json_text(j, lp_json_get(j, LP_JSON_ROOT, key), NULL);
 }
 
 int api_jstr(const char *body, const char *key, char *out, size_t cap) {
-    lp_json *j = api_jdoc(body);
+    const lp_json *j = api_jdoc(body);
     size_t n = 0;
     const char *s = lp_json_string(j, lp_json_get(j, LP_JSON_ROOT, key), &n);
     int ok = s && n < cap && !memchr(s, 0, n);
     if (ok) { memcpy(out, s, n); out[n] = 0; }
-    lp_json_free(j);
     return ok;
 }
 
 int api_jbool(const char *body, const char *key, int dflt) {
-    lp_json *j = api_jdoc(body);
+    const lp_json *j = api_jdoc(body);
     uint32_t v = lp_json_get(j, LP_JSON_ROOT, key);
     bool b; const char *s = lp_json_string(j, v, NULL);
-    int answer = lp_json_bool(j, v, &b) ? b : s && !strcmp(s, "true") ? 1 : s && !strcmp(s, "false") ? 0 : dflt;
-    lp_json_free(j);
-    return answer;
+    return lp_json_bool(j, v, &b) ? b : s && !strcmp(s, "true") ? 1 : s && !strcmp(s, "false") ? 0 : dflt;
 }
 
 int api_jint(const char *body, const char *key, int *out) {
-    lp_json *j = api_jdoc(body);
+    const lp_json *j = api_jdoc(body);
     int64_t v;
     int ok = lp_json_integer(j, lp_json_get(j, LP_JSON_ROOT, key), &v) && v >= INT_MIN && v <= INT_MAX;
     if (ok) *out = (int)v;
-    lp_json_free(j);
     return ok;
 }
 
 size_t api_parse_str_array(const char *body, const char *key, char **items, size_t max_items) {
-    lp_json *j = api_jdoc(body);
+    const lp_json *j = api_jdoc(body);
     uint32_t list = lp_json_get(j, LP_JSON_ROOT, key);
     size_t count = 0;
     if (lp_json_kind(j, list) == LP_JSON_ARRAY)
@@ -209,7 +227,6 @@ size_t api_parse_str_array(const char *body, const char *key, char **items, size
             size_t n = 0; const char *s = lp_json_string(j, item, &n);
             if (s && !memchr(s, 0, n)) items[count++] = strdup(s);
         }
-    lp_json_free(j);
     return count;
 }
 

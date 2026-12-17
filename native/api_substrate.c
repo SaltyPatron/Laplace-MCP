@@ -136,6 +136,19 @@ static void emit_att_rows(lp_buf *b, const Attested *att, int rows) {
     }
 }
 
+typedef struct {
+    int idx;
+    double conf;
+} SearchClaimOrder;
+
+static int search_claim_order_cmp(const void *a, const void *b) {
+    const SearchClaimOrder *x = (const SearchClaimOrder *)a;
+    const SearchClaimOrder *y = (const SearchClaimOrder *)b;
+    if (x->conf < y->conf) return 1;
+    if (x->conf > y->conf) return -1;
+    return (x->idx > y->idx) - (x->idx < y->idx);
+}
+
 /* One constituent. Tier 0 carries its codepoint. A tier at or above 2 carries the paths that hold it. */
 static void emit_down(lp_buf *b, const Down *d, int fan) {
     char eid[33];
@@ -164,19 +177,16 @@ static void emit_down(lp_buf *b, const Down *d, int fan) {
     if (d->cp < 0) {
         int nh = d->nh;
         Hold *h = d->h;
-        int *order = malloc(sizeof(int) * (size_t)(nh ? nh : 1));
-        double *conf = calloc((size_t)(nh ? nh : 1), sizeof(double));
+        SearchClaimOrder *order = malloc(sizeof(SearchClaimOrder) * (size_t)(nh ? nh : 1));
         int nco = 0, noo = 0;
         for (int i = 0; i < nh; i++) {
-            if (h[i].claim && h[i].stood) conf[i] = lp_confidence(&h[i].r, 2.0);
-            if (h[i].claim) order[nco++] = i;
-            else noo++;
+            if (h[i].claim) {
+                order[nco].idx = i;
+                order[nco].conf = h[i].stood ? lp_confidence(&h[i].r, 2.0) : 0.0;
+                nco++;
+            } else noo++;
         }
-        for (int a = 1; a < nco; a++) {
-            int k = order[a], p = a;
-            while (p > 0 && conf[order[p - 1]] < conf[k]) { order[p] = order[p - 1]; p--; }
-            order[p] = k;
-        }
+        if (nco > 1) lp_sort(order, (size_t)nco, sizeof(SearchClaimOrder), search_claim_order_cmp);
         int ncret = nco, noret = noo;
         if (fan > 0) {
             if (ncret > fan) ncret = fan;
@@ -184,14 +194,14 @@ static void emit_down(lp_buf *b, const Down *d, int fan) {
         }
         lp_buf_fmt(b, ",\"holds_read\":%d,\"claims_read\":%d,\"occurrences_read\":%d,\"claims\":[", nh, nco, noo);
         for (int i = 0; i < ncret; i++) {
-            Hold *s = &h[order[i]];
+            Hold *s = &h[order[i].idx];
             char id[33];
             int nids = 0;
             api_hex_id(&s->entity, id);
             lp_buf_fmt(b,
                     "%s{\"entity\":\"%s\",\"tier\":%d,\"stood\":%s,\"confidence\":%.6f,"
                     "\"rating\":%.3f,\"deviation\":%.3f,\"volatility\":%.6f,\"matches\":%" PRId64 ",\"constituents\":",
-                    i ? "," : "", id, (int)s->tier, s->stood ? "true" : "false", conf[order[i]],
+                    i ? "," : "", id, (int)s->tier, s->stood ? "true" : "false", order[i].conf,
                     s->r.rating, s->r.deviation, s->r.volatility, s->matches);
             emit_ids(b, s->path, s->path_len, &nids);
             lp_buf_fmt(b, ",\"n\":%d}", nids);
@@ -211,22 +221,8 @@ static void emit_down(lp_buf *b, const Down *d, int fan) {
         emit_att_rows(b, d->att, d->natt);
         lp_buf_byte(b, ']');
         free(order);
-        free(conf);
     }
     lp_buf_byte(b, '}');
-}
-
-typedef struct {
-    int idx;
-    double conf;
-} SearchClaimOrder;
-
-static int search_claim_order_cmp(const void *a, const void *b) {
-    const SearchClaimOrder *x = (const SearchClaimOrder *)a;
-    const SearchClaimOrder *y = (const SearchClaimOrder *)b;
-    if (x->conf < y->conf) return 1;
-    if (x->conf > y->conf) return -1;
-    return (x->idx > y->idx) - (x->idx < y->idx);
 }
 
 void on_search(int c, const char *body) {
@@ -256,7 +252,10 @@ void on_search(int c, const char *body) {
         return;
     }
     int fan = 0;
-    api_jint(body, "fan", &fan);
+    if (api_jvalue(body, "fan") && (!api_jint(body, "fan", &fan) || fan < 0 || fan > 65536)) {
+        api_http(c, 400, "{\"error\":\"fan must be an integer between 0 and 65536\"}");
+        return;
+    }
     int text_input=np>0;
     if(!text_input){lp_id_unhex(idbuf,&trunk.id);api_hex_id(&trunk.id,idbuf);}
     const lp_tier0_record *cached=lp_highway_find(api_view_highway(),&trunk.id);
@@ -386,12 +385,36 @@ void on_search(int c, const char *body) {
         if (ncret > fan) ncret = fan;
         if (noret > fan) noret = fan;
     }
+    int have_db_hilbert = 0;
+    int64_t db_hilbert = 0;
+    int have_db_coord = 0;
+    double db_coord[4] = { 0, 0, 0, 0 };
+    if (!np && recorded >= 0) {
+        uint8_t has_c = 0;
+        coords_of(pg, &trunk.id, 1, db_coord, &has_c);
+        have_db_coord = has_c ? 1 : 0;
+        Args ha = { 0 };
+        arg_ids(&ha, &trunk.id, 1);
+        PGresult *hr = db_call_try(pg, LP_SQL_ENTITIES_ORDINAL_HILBERT, &ha, err, sizeof err);
+        args_free(&ha);
+        if (hr) {
+            if (PQntuples(hr) > 0) {
+                db_hilbert = col_i64(hr, 0, 1);
+                have_db_hilbert = 1;
+            }
+            PQclear(hr);
+        }
+    }
     lp_buf out = { 0 };
     lp_buf_fmt(&out,
             "{\"id\":\"%s\",\"tier\":%u,\"fan\":%d,\"coord\":",
             idbuf, recorded>=0?(unsigned)recorded:trunk.tier, fan);
-    if (np) api_coord_json(&trunk, &out); else lp_buf_cstr(&out, "null");
-    lp_buf_fmt(&out, ",\"hilbert\":\"%016llx\",\"parts\":[", np ? (unsigned long long)lp_hilbert4(&trunk.c) : 0ull);
+    if (np) api_coord_json(&trunk, &out);
+    else if (have_db_coord) lp_buf_fmt(&out, "[%.17g,%.17g,%.17g,%.17g]", db_coord[0], db_coord[1], db_coord[2], db_coord[3]);
+    else lp_buf_cstr(&out, "null");
+    if (np) lp_buf_fmt(&out, ",\"hilbert\":\"%016llx\",\"parts\":[", (unsigned long long)lp_hilbert4(&trunk.c));
+    else if (have_db_hilbert) lp_buf_fmt(&out, ",\"hilbert\":\"%016llx\",\"parts\":[", (unsigned long long)db_hilbert);
+    else lp_buf_cstr(&out, ",\"hilbert\":null,\"parts\":[");
     if (np) api_parts_json(parts, np, &out);
     lp_buf_fmt(&out,
             "],\"parts_total\":%zu,\"parts_complete\":%s,\"ms\":{\"identity\":%.3f,\"database\":%.3f},"

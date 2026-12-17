@@ -89,10 +89,12 @@ char **api_cw_file_names(Reader *rd, const lp_id *files, size_t count) {
 }
 
 char *api_cw_file_name(Reader *rd, const lp_id *file) {
-    char **paths = api_cw_file_names(rd, file, 1);
-    char *path = paths[0];
-    free(paths);
-    return path;
+    ReaderFileMeta m = { 0 };
+    if (!reader_file_meta(rd, file, &m)) return strdup("");
+    char *out = m.pathname ? m.pathname : m.filename ? m.filename : strdup("");
+    if (m.pathname && m.filename) free(m.filename);
+    free(m.syntax);
+    return out;
 }
 
 size_t cw_lines(const char *text, size_t upto) {
@@ -618,7 +620,7 @@ void on_code_where(int c, const char *body) {
         f.count=fo_outline(pg,rd,&d.node[i].id,&f.declarations,&f.text,&f.length);
         for(size_t k=0;k<f.count;k++) if(!strcmp(f.declarations[k].name,name)) f.rank.defines=1;
         const char *at=f.text;
-        while((at=strstr(at,name))){ f.rank.occ++; at+=strlen(name); }
+        while(at && (at=strstr(at,name))){ f.rank.occ++; at+=strlen(name); }
         if(!f.rank.occ||(defs_only&&!f.rank.defines)){fo_free(f.declarations,f.count);free(f.text);free(path);continue;}
         found[nf++]=f;
     }

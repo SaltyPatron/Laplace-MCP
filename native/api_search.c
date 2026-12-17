@@ -42,6 +42,8 @@ static void seg_put(void *sink, size_t offset, size_t length, const lp_ref *valu
     lp_push((Segs *)sink, ((Seg){ offset, length }));
 }
 static int seg_word(const char *s, const Seg *g) {
+    const lp_layout *fl = api_flags();
+    if (fl) return lp_flags_is_word(fl, s + g->at, g->len) ? 1 : 0;
     for (size_t i = 0; i < g->len; i++) {
         unsigned char ch = (unsigned char)s[g->at + i];
         if (ch >= 0x80 || isalnum(ch)) return 1;
@@ -107,7 +109,8 @@ static lp_ref qdag_compose(void *sink, const lp_ref *ch, uint32_t n, uint8_t tie
         if (cp < 0) continue;
         uint8_t u[4]; size_t l = lp_utf8_put((uint32_t)cp, u);
         for (size_t j = 0; j < l; j++) lp_push(&text, (char)u[j]);
-        x.word |= cp >= 0x80 || isalnum((int)cp);
+        const lp_layout *fl = api_flags();
+        x.word |= fl ? (lp_flags_is_word(fl, (const char *)u, l) ? 1 : 0) : (cp >= 0x80 || isalnum((int)cp));
     }
     lp_push(&text, 0);
     x.text = text.v;
@@ -165,7 +168,13 @@ static void query_terms(PGconn *pg, const char *s, Terms *t, size_t *qnodes, siz
         const QNode *x = qdag_node(&d, &id);
         if (!x) {                                                             /* a codepoint: a term when held and a letter or digit */
             int64_t cp = lp_tier0_codepoint(T0, &id);
-            if (cp >= 0 && (cp >= 0x80 || isalnum((int)cp))) { char u[8] = { 0 }; lp_utf8_put((uint32_t)cp, (uint8_t *)u); term_add(t, u, 0, strlen(u)); }
+            if (cp >= 0) {
+                char u[8] = { 0 };
+                size_t ul = lp_utf8_put((uint32_t)cp, (uint8_t *)u);
+                const lp_layout *fl = api_flags();
+                int isw = fl ? (lp_flags_is_word(fl, u, ul) ? 1 : 0) : (cp >= 0x80 || isalnum((int)cp));
+                if (isw) term_add(t, u, 0, ul);
+            }
             continue;
         }
         if (held[x - d.node.v]) { if (x->word) term_add(t, x->text, 0, strlen(x->text)); continue; }
@@ -772,7 +781,16 @@ void on_rerank(int c, const char *body) {
     size_t qclen = 0;
     for (int b = 0; b < q.n; b++) {
         int64_t u = lp_idmap_find(umap, &q.id[b]);
-        if (u >= 0 && uhas[u]) { memcpy(qcurve + qclen * 4u, ucoords + (size_t)u * 4u, 32); qclen++; }
+        if (u >= 0 && uhas[u]) {
+            memcpy(qcurve + qclen * 4u, ucoords + (size_t)u * 4u, 32);
+            qclen++;
+        } else {
+            lp_ref r;
+            if (api_name_entity(q.text[b], &r, NULL, 0, NULL)) {
+                lp_coord_xyzm(&r.c, qcurve + qclen * 4u);
+                qclen++;
+            }
+        }
     }
 
     RerankItem *items = calloc(nd, sizeof *items);
@@ -788,7 +806,16 @@ void on_rerank(int c, const char *body) {
         size_t dclen = 0;
         for (int k = 0; k < d->n; k++) {
             int64_t u = lp_idmap_find(umap, &d->id[k]);
-            if (u >= 0 && uhas[u]) { memcpy(dcurve + dclen * 4u, ucoords + (size_t)u * 4u, 32); dclen++; }
+            if (u >= 0 && uhas[u]) {
+                memcpy(dcurve + dclen * 4u, ucoords + (size_t)u * 4u, 32);
+                dclen++;
+            } else {
+                lp_ref r;
+                if (api_name_entity(d->text[k], &r, NULL, 0, NULL)) {
+                    lp_coord_xyzm(&r.c, dcurve + dclen * 4u);
+                    dclen++;
+                }
+            }
         }
         if (qclen >= 1u && dclen >= 1u) {
             double fd = lp_frechet4(qcurve, qclen, dcurve, dclen);

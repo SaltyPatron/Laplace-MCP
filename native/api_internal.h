@@ -29,6 +29,7 @@ extern lp_text *TX;
 extern const char *ENGINE;
 
 const lp_highway *api_view_highway(void);
+const lp_layout *api_flags(void);
 void api_engine_resolve(void);
 void api_hex_id(const lp_id *id, char out[33]);
 int api_valid_id(const char *s);
@@ -125,6 +126,8 @@ void on_chess_players(int c, const char *body);
 void on_chess_player(int c, const char *body);
 void on_chess_games(int c, const char *body);
 void on_chess_game(int c, const char *body);
+void on_math_lookup(int c, const char *body);
+void on_proof_search(int c, const char *body);
 
 void api_capture_begin(int stdio_mode);
 const char *api_capture_end(int stdio_mode, int *code_out);

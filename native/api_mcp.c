@@ -55,6 +55,14 @@ static const lp_mcp_tool LPM_TOOLS[] = {
       "Inspect a game by its stored record ID.",
       "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}},\"required\":[\"id\"],\"additionalProperties\":false}",
       on_chess_game },
+    { "math_lookup",
+      "Resolve a Unicode math symbol, LaTeX command, or OpenMath URI against tier0.math perfcache (0 DB trips), returning its BLAKE3-128 ID, 4D coordinate, Hilbert key, section, and deterministic crosswalks.",
+      "{\"type\":\"object\",\"properties\":{\"token\":{\"type\":\"string\",\"minLength\":1}},\"required\":[\"token\"],\"additionalProperties\":false}",
+      on_math_lookup },
+    { "proof_search",
+      "Pure-substrate formal proof-state trajectory search across admitted Lean 4 (Mathlib4), Metamath, OpenMath, and Wikidata Math corpora using shared LpTrajField 4D curves, tier0.math crosswalks, GIN containment, 4D GiST KNN4D nomination, and Glicko-2 witness standing. Fail-closed when witnesses is empty.",
+      "{\"type\":\"object\",\"properties\":{\"goal\":{\"type\":\"string\",\"minLength\":1},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":24},\"witnesses\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"goal\"],\"additionalProperties\":false}",
+      on_proof_search },
     { "library",
       "Browse stored source and file trunks using their physicality kind role, independently of witness registration. Canonical-ID cursor pagination.",
       "{\"type\":\"object\",\"properties\":{\"after\":{\"type\":\"string\"}},\"required\":[]}",
@@ -297,11 +305,15 @@ static int is_jsonrpc_body(const char *body) {
 }
 
 void api_dispatch(int c, const char *method, const char *path, const char *body) {
-    if (!strcmp(path, "/mcp") && is_jsonrpc_body(body)) {
-        lp_mcp_rpc(c, body, api_lpm_shell());
-        return;
-    }
     if (!strcmp(path, "/mcp")) {
+        if (strcmp(method, "POST") != 0) {
+            api_http(c, 405, "{\"error\":\"method not allowed\"}");
+            return;
+        }
+        if (is_jsonrpc_body(body)) {
+            lp_mcp_rpc(c, body, api_lpm_shell());
+            return;
+        }
         char op[32] = "";
         if (!api_jstr(body, "op", op, sizeof op) || !op[0]) {
             api_http(c, 400, "{\"error\":\"op\"}");

@@ -74,5 +74,10 @@ with contextlib.ExitStack() as resources:
     assert (stalemate['covered'], stalemate['wdl'], stalemate['dtz'], stalemate['moves'], stalemate['line']) == (True, 'draw', 0, [], None), stalemate
     start = request('/v1/chess_tablebase', {'fen': 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq -'})
     assert (start['covered'], start['wdl'], start['line'], len(start['moves'])) == (False, None, None, 20), start
-    assert 'error' in request('/v1/chess_tablebase', {'fen': 'no position'})
+    try:
+        request('/v1/chess_tablebase', {'fen': 'no position'})
+        raise AssertionError('expected HTTP 400 on invalid FEN')
+    except urllib.error.HTTPError as err:
+        assert err.code == 400, err.code
+        assert 'error' in json.loads(err.read().decode('utf-8'))
 print('chess-tablebase: the tables answer the read, with no database; its line and claims are the Engine CLI\'s')

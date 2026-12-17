@@ -133,6 +133,8 @@ void lp_http_reply(int conn, int status_code, const char *json_body) {
                     : status_code == 400 ? "Bad Request"
                     : status_code == 401 ? "Unauthorized"
                     : status_code == 404 ? "Not Found"
+                    : status_code == 405 ? "Method Not Allowed"
+                    : status_code == 413 ? "Payload Too Large"
                                          : "Error";
     size_t blen = strlen(payload);
     char hdr[256];
@@ -315,7 +317,33 @@ void lp_mcp_rpc(int conn, const char *body, const lp_http_shell *shell) {
         if (shell->tools && shell->ntools > 0) {
             for (size_t i = 0; i < shell->ntools; i++) {
                 if (shell->tools[i].name && !strcmp(shell->tools[i].name, tool_name) && shell->tools[i].handler) {
-                    shell->tools[i].handler(conn, args_json);
+                    int schema_bad = 0;
+                    if (shell->tools[i].input_schema_json && strstr(shell->tools[i].input_schema_json, "\"additionalProperties\":false")) {
+                        lp_json *sdoc = lp_json_parse(shell->tools[i].input_schema_json, strlen(shell->tools[i].input_schema_json));
+                        lp_json *adoc = lp_json_parse(args_json, strlen(args_json));
+                        if (sdoc && adoc && lp_json_kind(adoc, LP_JSON_ROOT) == LP_JSON_OBJECT) {
+                            uint32_t props = lp_json_get(sdoc, LP_JSON_ROOT, "properties");
+                            uint32_t nkeys = lp_json_count(adoc, LP_JSON_ROOT);
+                            for (uint32_t ki = 0; ki < nkeys; ki++) {
+                                const char *kname = lp_json_key(adoc, LP_JSON_ROOT, ki);
+                                if (!kname || !kname[0]) continue;
+                                if (props == LP_JSON_NONE || lp_json_get(sdoc, props, kname) == LP_JSON_NONE) {
+                                    lp_buf ebuf = { 0 };
+                                    lp_buf_cstr(&ebuf, "{\"error\":\"unexpected argument: ");
+                                    lp_json_escape(&ebuf, kname, strlen(kname));
+                                    lp_buf_cstr(&ebuf, "\"}");
+                                    lp_buf_byte(&ebuf, 0);
+                                    lp_http_reply(conn, 400, (const char *)ebuf.b);
+                                    lp_buf_free(&ebuf);
+                                    schema_bad = 1;
+                                    break;
+                                }
+                            }
+                        }
+                        lp_json_free(sdoc);
+                        lp_json_free(adoc);
+                    }
+                    if (!schema_bad) shell->tools[i].handler(conn, args_json);
                     handled = 1;
                     break;
                 }
@@ -417,6 +445,59 @@ static int request_authorized(const char *req, const char *head_end) {
     return 0;
 }
 
+static int header_is_chunked(const char *req, const char *hb) {
+    for (const char *h = req; h < hb; ) {
+        const char *eol = strstr(h, "\r\n");
+        if (!eol || eol > hb) eol = hb;
+        if ((size_t)(eol - h) >= 18 && !strncasecmp(h, "transfer-encoding:", 18)) {
+            const char *v = h + 18;
+            while (v < eol && (*v == ' ' || *v == '\t')) v++;
+            for (const char *p = v; p + 7 <= eol; p++)
+                if (!strncasecmp(p, "chunked", 7)) return 1;
+        }
+        h = eol + 2;
+    }
+    return 0;
+}
+
+/* Decode HTTP/1.1 chunked body in-place. Returns 1 when complete, 0 when more
+ * bytes are needed, -1 on framing error. */
+static int decode_chunked_inplace(char *body, size_t body_len, size_t *out_len) {
+    size_t r = 0, w = 0;
+    for (;;) {
+        const char *line = body + r;
+        const char *crlf = NULL;
+        for (size_t i = r; i + 1 < body_len; i++) {
+            if (body[i] == '\r' && body[i + 1] == '\n') { crlf = body + i; break; }
+        }
+        if (!crlf) return 0;
+        char *endp = NULL;
+        unsigned long long sz = strtoull(line, &endp, 16);
+        if (endp == line) return -1;
+        while (endp < crlf && (*endp == ' ' || *endp == '\t')) endp++;
+        if (endp < crlf && *endp != ';') return -1;
+        r = (size_t)(crlf - body) + 2;
+        if (sz == 0) {
+            if (r + 2 > body_len) return 0;
+            if (body[r] == '\r' && body[r + 1] == '\n') {
+                body[w] = 0;
+                if (out_len) *out_len = w;
+                return 1;
+            }
+            const char *end_trail = strstr(body + r, "\r\n\r\n");
+            if (!end_trail) return 0;
+            body[w] = 0;
+            if (out_len) *out_len = w;
+            return 1;
+        }
+        if (sz > body_len - r || body_len - r - (size_t)sz < 2) return 0;
+        if (body[r + (size_t)sz] != '\r' || body[r + (size_t)sz + 1] != '\n') return -1;
+        if (w != r) memmove(body + w, body + r, (size_t)sz);
+        w += (size_t)sz;
+        r += (size_t)sz + 2;
+    }
+}
+
 int lp_http_serve(const char *host, int port, const lp_http_shell *shell) {
     const char *env_name      = (shell && shell->token_env && shell->token_env[0]) ? shell->token_env : "LAPLACE_MCP_TOKEN";
     const char *file_env_name = (shell && shell->token_file_env && shell->token_file_env[0]) ? shell->token_file_env : "LAPLACE_MCP_TOKEN_FILE";
@@ -443,12 +524,19 @@ int lp_http_serve(const char *host, int port, const lp_http_shell *shell) {
     memset(&a, 0, sizeof a);
     a.sin_family = AF_INET;
     a.sin_port = htons((uint16_t)port);
-    if (inet_pton(AF_INET, host, &a.sin_addr) != 1) return 1;
-    if (bind(s, (struct sockaddr *)&a, sizeof a) != 0) {
-        perror("bind");
+    if (inet_pton(AF_INET, host, &a.sin_addr) != 1) {
+        close_sock(s);
         return 1;
     }
-    if (listen(s, 64) != 0) return 1;
+    if (bind(s, (struct sockaddr *)&a, sizeof a) != 0) {
+        perror("bind");
+        close_sock(s);
+        return 1;
+    }
+    if (listen(s, 64) != 0) {
+        close_sock(s);
+        return 1;
+    }
     fprintf(stderr, "%s %s:%d\n", sname, host, port);
     for (;;) {
         int c = (int)accept(s, NULL, NULL);
@@ -465,7 +553,7 @@ int lp_http_serve(const char *host, int port, const lp_http_shell *shell) {
         char *req = malloc(1 << 20);
         if (!req) { close_sock(c); continue; }
         size_t got = 0, rcap = 1 << 20;
-        int bad_len = 0, too_large = 0;
+        int bad_len = 0, too_large = 0, chunked = 0;
         while (got + 1 < rcap) {
             lp_ssize_t r = recv(c, req + got, (int)(rcap - 1 - got), 0);
             if (r <= 0) break;
@@ -473,6 +561,14 @@ int lp_http_serve(const char *host, int port, const lp_http_shell *shell) {
             req[got] = 0;
             char *hb = strstr(req, "\r\n\r\n");
             if (!hb) continue;
+            chunked = header_is_chunked(req, hb);
+            size_t hdr_len = (size_t)(hb + 4 - req);
+            if (chunked) {
+                /* Wait until chunked stream terminates with 0\r\n...\r\n. */
+                const char *b = hb + 4;
+                if (strstr(b, "\r\n0\r\n\r\n") || (got - hdr_len >= 5 && !memcmp(b, "0\r\n\r\n", 5))) break;
+                continue;
+            }
             long need = 0;
             /* Case-insensitive Content-Length scan strictly within headers [req, hb). */
             for (const char *h = req; h < hb; ) {
@@ -496,7 +592,6 @@ int lp_http_serve(const char *host, int port, const lp_http_shell *shell) {
                 h = eol + 2;
             }
             if (bad_len) break;
-            size_t hdr_len = (size_t)(hb + 4 - req);
             if ((size_t)need >= rcap - hdr_len) { too_large = 1; break; }
             if ((long)(got - hdr_len) >= need) break;
         }
@@ -526,6 +621,17 @@ int lp_http_serve(const char *host, int port, const lp_http_shell *shell) {
             free(req);
             close_sock(c);
             continue;
+        }
+        if (body && chunked) {
+            char *chunk_body = body + 4;
+            size_t body_len = got - (size_t)(chunk_body - req);
+            int dec = decode_chunked_inplace(chunk_body, body_len, NULL);
+            if (dec != 1) {
+                lp_http_reply(c, 400, "{\"error\":\"invalid chunked request body\"}");
+                free(req);
+                close_sock(c);
+                continue;
+            }
         }
         body = body ? body + 4 : "";
         if (shell && shell->dispatch_http)

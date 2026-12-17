@@ -71,7 +71,7 @@ void on_translate(int c, const char *body) {
         api_http(c, 400, "{\"error\":\"input, from, to\"}");
         return;
     }
-    char *av[] = { (char *)ENGINE, "translate", word, from, to, NULL };
+    char *av[] = { (char *)ENGINE, "translate", "--", word, from, to, NULL };
     api_on_engine(c, av);
 }
 
@@ -81,7 +81,7 @@ void on_pull(int c, const char *body) {
         api_http(c, 400, "{\"error\":\"input\"}");
         return;
     }
-    char *av[] = { (char *)ENGINE, "pull", text, NULL };
+    char *av[] = { (char *)ENGINE, "pull", "--", text, NULL };
     api_on_engine(c, av);
 }
 
