@@ -98,7 +98,7 @@ void on_proof_search(int c, const char *body) {
         limit = (int)lv;
     }
 
-    lp_id wits[LP_PROOF_MAX_WITNESSES];
+    lp_id wits[LPM_PROOF_MAX_WITNESSES];
     int nwits = 0, scoped = 0;
     uint32_t w_node = lp_json_get(doc, LP_JSON_ROOT, "witnesses");
     if (w_node != LP_JSON_NONE) {
@@ -109,9 +109,10 @@ void on_proof_search(int c, const char *body) {
         }
         scoped = 1;
         size_t wn = lp_json_count(doc, w_node);
-        if (wn > LP_PROOF_MAX_WITNESSES) {
+        if (wn > LPM_PROOF_MAX_WITNESSES) {
             lp_json_free(doc);
-            api_reply_error(c, 400, "witnesses may contain at most 64 IDs", NULL);
+            api_reply_error(c, 400, "witnesses may contain at most "
+                            LPM_STRINGIFY(LPM_PROOF_MAX_WITNESSES) " IDs", NULL);
             return;
         }
         for (size_t i = 0; i < wn; i++) {

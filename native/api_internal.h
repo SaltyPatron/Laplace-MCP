@@ -127,6 +127,10 @@ void on_chess_player(int c, const char *body);
 void on_chess_games(int c, const char *body);
 void on_chess_game(int c, const char *body);
 void on_math_lookup(int c, const char *body);
+/* The wire limit also applies to Engine packages predating the CLI bound. */
+#define LPM_PROOF_MAX_WITNESSES 64
+#define LPM_STRINGIFY_INNER(x) #x
+#define LPM_STRINGIFY(x) LPM_STRINGIFY_INNER(x)
 void on_proof_search(int c, const char *body);
 
 void api_capture_begin(int stdio_mode);
