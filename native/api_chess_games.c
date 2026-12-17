@@ -1486,7 +1486,7 @@ void on_chess_player(int c, const char *body){
     append_json_field(&o, j, LP_JSON_ROOT, "offset");
     lp_buf_cstr(&o, ",\"games\":[");
     static const char *const GAME_FIELDS[] = {
-        "id", "line", "white", "black", "result", "date", "event", "eco", "as_white", "opponent", "outcome"
+        "id", "line", "white", "black", "result", "date", "event", "eco", "as_white", "both_sides", "opponent", "outcome"
     };
     for (uint32_t i = 0; i < ng; i++) {
         uint32_t gi = lp_json_item(j, games_arr, i);
