@@ -71,11 +71,18 @@ static int line_run_of(const uint8_t *ewkb, size_t len, lp_id **out_ids){
     return (int)total;
 }
 static int is_position_path(const uint8_t *ewkb, size_t len){
-    lp_id part[8];
-    size_t n = lp_path_ids(ewkb, len, part, 8);
-    if (n < 4 || n > 7) return 0;
-    int64_t side = lp_tier0_codepoint(T0, &part[1]);
-    return (side == 'w' || side == 'b') && lp_tier0_codepoint(T0, &part[0]) < 0;
+    lp_id part[72];
+    size_t n = lp_path_ids(ewkb, len, part, 72);
+    if (n < 4 || n >= 72) return 0;
+    for (size_t si = 1; si + 3 <= n; si++) {
+        int64_t side = lp_tier0_codepoint(T0, &part[si]);
+        if ((side == 'w' || side == 'b') && n - si <= 6) {
+            for (size_t j = 0; j < si; j++)
+                if (lp_tier0_codepoint(T0, &part[j]) >= 0) return 0;
+            return 1;
+        }
+    }
+    return 0;
 }
 
 /* keys: the positions asked about. routes 1 reads the lines through them; 0 their own names alone (a list of games).
@@ -262,32 +269,87 @@ static size_t game_positions(PGconn *pg, const char *pgn, const lp_id *line_id, 
     holds_free(paths, np); *line = *line_id; return n;
 }
 
-/* POST /v1/chess_game_openings {pgn} | {line} | {pgns: [...]}: per game {line, plies: [{ply, position, openings}],
- * deepest, out_of_book_at}; for pgns, [{deepest}] in their order (null where a game does not replay). */
+/* POST /v1/chess_game_openings {pgn} | {line} | {pgns: [...]} | {lines: [...]}: per game {line, plies: [{ply, position, openings}],
+ * deepest, out_of_book_at}; for pgns/lines, [{deepest}] in their order (null where a game does not replay or line is unknown). */
 void on_chess_game_openings(int c, const char *body){
-    int has_pgns = api_jvalue(body, "pgns") != NULL;
-    int has_pgn  = api_jvalue(body, "pgn") != NULL;
-    int has_line = api_jvalue(body, "line") != NULL;
-    if (has_pgns + has_pgn + has_line > 1) {
-        api_reply_error(c, 400, "supply only one of pgn, line, or pgns", NULL);
+    int has_pgns  = api_jvalue(body, "pgns") != NULL;
+    int has_lines = api_jvalue(body, "lines") != NULL;
+    int has_pgn   = api_jvalue(body, "pgn") != NULL;
+    int has_line  = api_jvalue(body, "line") != NULL;
+    if (has_pgns + has_lines + has_pgn + has_line > 1) {
+        api_reply_error(c, 400, "supply only one of pgn, line, pgns, or lines", NULL);
         return;
     }
-    if (has_pgns) {
+    if (has_pgns || has_lines) {
+        const char *field = has_pgns ? "pgns" : "lines";
         lp_json *doc = body ? lp_json_parse(body, strlen(body)) : NULL;
-        uint32_t pn = doc ? lp_json_get(doc, LP_JSON_ROOT, "pgns") : LP_JSON_NONE;
+        uint32_t pn = doc ? lp_json_get(doc, LP_JSON_ROOT, field) : LP_JSON_NONE;
         if (!doc || pn == LP_JSON_NONE || lp_json_kind(doc, pn) != LP_JSON_ARRAY) {
             if (doc) lp_json_free(doc);
-            api_reply_error(c, 400, "pgns must be an array of strings", NULL);
+            api_reply_error(c, 400, has_pgns ? "pgns must be an array of strings" : "lines must be an array of 32-hex IDs", NULL);
             return;
         }
         uint32_t ntotal = lp_json_count(doc, pn);
         lp_json_free(doc);
         if (ntotal > GAMES_MAX) {
-            api_reply_error(c, 400, "pgns exceeds maximum of 512 games", NULL);
+            api_reply_error(c, 400, has_pgns ? "pgns exceeds maximum of 512 games" : "lines exceeds maximum of 512 lines", NULL);
             return;
         }
     }
     PGconn *pg = api_db(); if (!pg) { db_unavailable(c); return; }
+    if (has_lines) {
+        char *list[GAMES_MAX]; size_t ngames = api_parse_str_array(body, "lines", list, GAMES_MAX);
+        lp_id *req = calloc(ngames ? ngames : 1, sizeof(lp_id));
+        uint8_t *valid = calloc(ngames ? ngames : 1, 1);
+        lp_idmap *uniq = lp_idmap_sized(sizeof(int));
+        lp_id *qids = calloc(ngames ? ngames : 1, sizeof(lp_id));
+        size_t nq = 0;
+        for (size_t g = 0; g < ngames; g++) {
+            if (list[g] && api_valid_id(list[g])) {
+                lp_id_unhex(list[g], &req[g]);
+                valid[g] = 1;
+                bool fr; size_t slot = lp_idmap_put(uniq, &req[g], &fr);
+                if (fr) { *(int *)lp_idmap_at(uniq, slot) = -1; qids[nq++] = req[g]; }
+            }
+            free(list[g]);
+        }
+        int np = 0;
+        Hold *paths = nq ? paths_of(pg, qids, (int)nq, &np) : NULL;
+        for (int k = 0; k < np; k++) {
+            int64_t slot = lp_idmap_find(uniq, &paths[k].entity);
+            if (slot >= 0) {
+                int *pi = (int *)lp_idmap_at(uniq, (size_t)slot);
+                if (*pi < 0) *pi = k;
+            }
+        }
+        lp_id *all = malloc(sizeof(lp_id) * (ngames ? ngames : 1) * (GAME_PLIES + 1));
+        size_t *count = calloc(ngames ? ngames : 1, sizeof(size_t));
+        size_t total = 0;
+        for (size_t g = 0; g < ngames; g++) {
+            if (!valid[g]) continue;
+            int64_t slot = lp_idmap_find(uniq, &req[g]);
+            if (slot < 0) continue;
+            int pi = *(const int *)lp_idmap_at(uniq, (size_t)slot);
+            if (pi < 0) continue;
+            size_t n = 0;
+            if (is_position_path(paths[pi].path, (size_t)paths[pi].path_len)) {
+                all[total + n++] = req[g];
+            } else {
+                lp_id *ids = NULL; int len = line_run_of(paths[pi].path, (size_t)paths[pi].path_len, &ids);
+                for (int j = 0; j < len && n <= GAME_PLIES; j++) all[total + n++] = ids[j];
+                free(ids);
+            }
+            count[g] = n;
+            total += n;
+        }
+        holds_free(paths, np);
+        lp_idmap_free(uniq); free(qids); free(req); free(valid);
+        Book b; if (!book_read(pg, all, (int)total, 0, NULL, &b)) { book_free(&b); free(all); free(count); api_reply_error(c, 500, "tier0", NULL); return; }
+        lp_buf o = { 0 }; size_t at = 0; lp_buf_byte(&o, '[');
+        for (size_t g = 0; g < ngames; g++) { lp_buf_fmt(&o, "%s{\"deepest\":", g ? "," : ""); emit_deepest(&o, &b, all + at, count[g]); lp_buf_byte(&o, '}'); at += count[g]; }
+        lp_buf_byte(&o, ']');
+        book_free(&b); free(all); free(count); api_reply_buf(c, 200, &o); return;
+    }
     if (has_pgns) {
         char *list[GAMES_MAX]; size_t ngames = api_parse_str_array(body, "pgns", list, GAMES_MAX), total = 0;
         lp_id *all = malloc(sizeof(lp_id) * (ngames ? ngames : 1) * (GAME_PLIES + 1)); size_t *count = calloc(ngames ? ngames : 1, sizeof(size_t));
@@ -302,7 +364,7 @@ void on_chess_game_openings(int c, const char *body){
     size_t n = 0; int recorded = 0;
     if (api_jstr(body, "pgn", pgn, cap)) n = game_positions(pg, pgn, NULL, positions, &line);
     else if (api_jstr(body, "line", idtext, sizeof idtext) && api_valid_id(idtext)) { lp_id_unhex(idtext, &line_id); n = game_positions(pg, NULL, &line_id, positions, &line); recorded = 1; }
-    else { free(pgn); free(positions); api_reply_error(c, 400, "pgn, line or pgns", NULL); return; }
+    else { free(pgn); free(positions); api_reply_error(c, 400, "pgn, line, pgns or lines", NULL); return; }
     free(pgn);
     if (!n) { free(positions); api_reply_error(c, 400, "the game does not replay, or the line is no recorded line", NULL); return; }
     Book b; if (!book_read(pg, positions, (int)n, 1, recorded ? &line : NULL, &b)) { book_free(&b); free(positions); api_reply_error(c, 500, "tier0", NULL); return; }

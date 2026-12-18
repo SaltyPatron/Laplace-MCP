@@ -899,6 +899,10 @@ static int ascii_lower_copy(const char *s, size_t len, char *out){
     out[len] = '\0';
     return changed;
 }
+static int ascii_has_upper(const char *s){
+    for (; s && *s; s++) if (*s >= 'A' && *s <= 'Z') return 1;
+    return 0;
+}
 static int ascii_ieq(const char *a, const char *b){
     if (!a || !b) return 0;
     while (*a && *b) {
@@ -1200,6 +1204,37 @@ static int load_fide_profile(PGconn *pg, Reader *rd, const lp_id *fnode, const c
         prof->name = malloc(len + 1);
         memcpy(prof->name, prof->aliases.v[best_ni].name, len + 1);
     }
+    /* Collapse ASCII-case-equivalent online handles (e.g. MagnusCarlsen vs magnuscarlsen
+     * on Chess.com/Lichess) into one canonical alias row; on_chess_player still queries
+     * all case variants in the database and aggregates their game counts onto this row. */
+    size_t out_n = 0;
+    for (size_t i = 0; i < prof->aliases.n; i++) {
+        FideAlias cur = prof->aliases.v[i];
+        int merged = 0;
+        if (cur.kind != ALIAS_FIDE && cur.name && *cur.name) {
+            for (size_t j = 0; j < out_n; j++) {
+                FideAlias *dst = &prof->aliases.v[j];
+                if (dst->kind != cur.kind || !dst->name || !ascii_ieq(dst->name, cur.name)) continue;
+                int cu = ascii_has_upper(cur.name), du = ascii_has_upper(dst->name);
+                int better = 0;
+                if (cu != du) better = cu > du;
+                else if (cur.stood != dst->stood) better = cur.stood > dst->stood;
+                else if (cur.stood && cur.rating != dst->rating) better = cur.rating > dst->rating;
+                else if (cur.stood && cur.matches != dst->matches) better = cur.matches > dst->matches;
+                else better = strcmp(cur.name, dst->name) < 0;
+                if (better) {
+                    free(dst->name);
+                    *dst = cur;
+                } else {
+                    free(cur.name);
+                }
+                merged = 1;
+                break;
+            }
+        }
+        if (!merged) prof->aliases.v[out_n++] = cur;
+    }
+    prof->aliases.n = out_n;
     return 1;
 }
 
