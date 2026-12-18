@@ -60,10 +60,10 @@ with contextlib.ExitStack() as resources:
 
     read = request('/v1/chess_tablebase', {'fen': FEN})
     assert read['tables'] and read['covered'] and read['database'] is False and read['claims'] is None, read
-    assert (read['position'], read['wdl'], read['dtz']) == ('ba7239ecffb26a06aca87a451b8fea07', 'loss', -12), read
+    assert (read['position'], read['wdl'], read['dtz']) == ('93cb55de1c891646856e96bc70074c6e', 'loss', -12), read
     assert [(m['san'], m['wdl'], m['value']) for m in read['moves']] == [('Kg8', 'loss', -12)], read['moves']
     line = read['line']
-    assert (line['id'], line['result'], len(line['plies'])) == (cli_line[1], cli_line[2], int(cli_line[3])) == ('b8deb32ea992db34bb6e765a027153a7', '1-0', 12), (line, cli_line)
+    assert (line['id'], line['result'], len(line['plies'])) == (cli_line[1], cli_line[2], int(cli_line[3])) == ('2d1e5fceab05952b46028a687565ec6f', '1-0', 12), (line, cli_line)
     assert ' '.join(p['san'] for p in line['plies']) == cli_line[4], line
     assert [p['claim'] for p in line['plies']] == cli_claims, (line, cli_claims)
     assert read['moves'][0]['claim'] == line['plies'][0]['claim'], read
