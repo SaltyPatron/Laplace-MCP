@@ -19,8 +19,6 @@
 #include "chess_tablebase.h"
 
 #define LINES_CAP 20000
-#define GAME_PLIES 1024
-#define GAMES_MAX 512
 
 typedef struct { lp_id position, line, name, eco; int plies, has_line, has_name, has_eco, stood; lp_rating r; } Named;
 typedef struct { int key; lp_id position; int plies; } Route;            /* a position at or before key's along a line */
@@ -249,24 +247,55 @@ static const void *chess_grammar(const char *name) {
     return lang;
 }
 
-static size_t game_positions(PGconn *pg, const char *pgn, const lp_id *line_id, lp_id *positions, lp_id *line){
+static size_t game_positions(PGconn *pg, const char *pgn, const lp_id *line_id, lp_id **out, lp_id *line){
+    *out = NULL;
     if (pgn) {
+        /* Each main-line SAN consumes at least one byte. One extra slot
+         * accounts for the initial position, even with a FEN header. */
+        size_t cap = strlen(pgn) + 1;
+        lp_id *positions = *out = lp_alloc(cap * sizeof *positions);
         const void *full = chess_grammar("pgn"), *moves = chess_grammar("pgn_moves");
-        size_t n = full ? lp_chess_pgn_positions(full, pgn, strlen(pgn), positions, GAME_PLIES + 1, line) : 0;
-        if (!n && moves) n = lp_chess_pgn_positions(moves, pgn, strlen(pgn), positions, GAME_PLIES + 1, line);
+        size_t n = full ? lp_chess_pgn_positions(full, pgn, cap - 1, positions, cap, line) : 0;
+        if (!n && moves) n = lp_chess_pgn_positions(moves, pgn, cap - 1, positions, cap, line);
         return n;
     }
     int np = 0; Hold *paths = paths_of(pg, line_id, 1, &np); size_t n = 0;
     if (np > 0) {
         if (is_position_path(paths[0].path, (size_t)paths[0].path_len)) {
-            positions[n++] = *line_id;
+            *out = lp_alloc(sizeof **out); (*out)[n++] = *line_id;
         } else {
             lp_id *ids = NULL; int len = line_run_of(paths[0].path, (size_t)paths[0].path_len, &ids);
-            for (int j = 0; j < len && n <= GAME_PLIES; j++) positions[n++] = ids[j];
+            if (len > 0) {
+                n = (size_t)len;
+                *out = lp_alloc(n * sizeof **out);
+                memcpy(*out, ids, n * sizeof **out);
+            }
             free(ids);
         }
     }
     holds_free(paths, np); *line = *line_id; return n;
+}
+
+static void return_openings(int c, PGconn *pg, lp_id *all, size_t total, size_t *count, size_t ngames){
+    /* The native book ABI addresses the combined positions by signed int. */
+    if (total > INT_MAX) {
+        lp_free(all); lp_free(count); api_reply_error(c,400,"position count exceeds book ordinal range",NULL); return;
+    }
+    Book b = {0};
+    if (total && !book_read(pg,all,(int)total,0,NULL,&b)) {
+        book_free(&b); lp_free(all); lp_free(count); api_reply_error(c,500,"tier0",NULL); return;
+    }
+    lp_buf out = {0}; size_t at = 0;
+    lp_buf_byte(&out, '[');
+    for (size_t g=0; g<ngames; g++) {
+        lp_buf_fmt(&out,"%s{\"deepest\":",g ? "," : "");
+        if (count[g]) emit_deepest(&out,&b,all+at,count[g]);
+        else lp_buf_cstr(&out,"null");
+        lp_buf_byte(&out, '}'); at += count[g];
+    }
+    lp_buf_byte(&out, ']');
+    if (total) book_free(&b);
+    lp_free(all); lp_free(count); api_reply_buf(c,200,&out);
 }
 
 /* POST /v1/chess_game_openings {pgn} | {line} | {pgns: [...]} | {lines: [...]}: per game {line, plies: [{ply, position, openings}],
@@ -280,25 +309,15 @@ void on_chess_game_openings(int c, const char *body){
         api_reply_error(c, 400, "supply only one of pgn, line, pgns, or lines", NULL);
         return;
     }
-    if (has_pgns || has_lines) {
-        const char *field = has_pgns ? "pgns" : "lines";
-        lp_json *doc = body ? lp_json_parse(body, strlen(body)) : NULL;
-        uint32_t pn = doc ? lp_json_get(doc, LP_JSON_ROOT, field) : LP_JSON_NONE;
-        if (!doc || pn == LP_JSON_NONE || lp_json_kind(doc, pn) != LP_JSON_ARRAY) {
-            if (doc) lp_json_free(doc);
-            api_reply_error(c, 400, has_pgns ? "pgns must be an array of strings" : "lines must be an array of 32-hex IDs", NULL);
-            return;
-        }
-        uint32_t ntotal = lp_json_count(doc, pn);
-        lp_json_free(doc);
-        if (ntotal > GAMES_MAX) {
-            api_reply_error(c, 400, has_pgns ? "pgns exceeds maximum of 512 games" : "lines exceeds maximum of 512 lines", NULL);
-            return;
-        }
+    const char **list = NULL;
+    size_t ngames = 0;
+    if (has_lines || has_pgns) {
+        ngames = api_parse_str_array(body,has_lines ? "lines" : "pgns",&list);
+        if (!ngames) { api_reply_error(c,400,"expected a non-empty array of games",NULL); return; }
     }
-    PGconn *pg = api_db(); if (!pg) { db_unavailable(c); return; }
+    PGconn *pg = api_db(); if (!pg) { lp_free(list); db_unavailable(c); return; }
+    lp_vec(lp_id) batch = {0};
     if (has_lines) {
-        char *list[GAMES_MAX]; size_t ngames = api_parse_str_array(body, "lines", list, GAMES_MAX);
         lp_id *req = calloc(ngames ? ngames : 1, sizeof(lp_id));
         uint8_t *valid = calloc(ngames ? ngames : 1, 1);
         lp_idmap *uniq = lp_idmap_sized(sizeof(int));
@@ -311,8 +330,8 @@ void on_chess_game_openings(int c, const char *body){
                 bool fr; size_t slot = lp_idmap_put(uniq, &req[g], &fr);
                 if (fr) { *(int *)lp_idmap_at(uniq, slot) = -1; qids[nq++] = req[g]; }
             }
-            free(list[g]);
         }
+        lp_free(list);
         int np = 0;
         Hold *paths = nq ? paths_of(pg, qids, (int)nq, &np) : NULL;
         for (int k = 0; k < np; k++) {
@@ -322,8 +341,7 @@ void on_chess_game_openings(int c, const char *body){
                 if (*pi < 0) *pi = k;
             }
         }
-        lp_id *all = malloc(sizeof(lp_id) * (ngames ? ngames : 1) * (GAME_PLIES + 1));
-        size_t *count = calloc(ngames ? ngames : 1, sizeof(size_t));
+        size_t *count = lp_zalloc(ngames * sizeof *count);
         size_t total = 0;
         for (size_t g = 0; g < ngames; g++) {
             if (!valid[g]) continue;
@@ -333,10 +351,15 @@ void on_chess_game_openings(int c, const char *body){
             if (pi < 0) continue;
             size_t n = 0;
             if (is_position_path(paths[pi].path, (size_t)paths[pi].path_len)) {
-                all[total + n++] = req[g];
+                lp_push(&batch,req[g]); n = 1;
             } else {
                 lp_id *ids = NULL; int len = line_run_of(paths[pi].path, (size_t)paths[pi].path_len, &ids);
-                for (int j = 0; j < len && n <= GAME_PLIES; j++) all[total + n++] = ids[j];
+                if (len > 0) {
+                    n = (size_t)len;
+                    lp_vec_reserve(&batch,batch.n + n);
+                    memcpy(batch.v + batch.n, ids, n * sizeof *ids);
+                    batch.n += n;
+                }
                 free(ids);
             }
             count[g] = n;
@@ -344,30 +367,33 @@ void on_chess_game_openings(int c, const char *body){
         }
         holds_free(paths, np);
         lp_idmap_free(uniq); free(qids); free(req); free(valid);
-        Book b; if (!book_read(pg, all, (int)total, 0, NULL, &b)) { book_free(&b); free(all); free(count); api_reply_error(c, 500, "tier0", NULL); return; }
-        lp_buf o = { 0 }; size_t at = 0; lp_buf_byte(&o, '[');
-        for (size_t g = 0; g < ngames; g++) { lp_buf_fmt(&o, "%s{\"deepest\":", g ? "," : ""); emit_deepest(&o, &b, all + at, count[g]); lp_buf_byte(&o, '}'); at += count[g]; }
-        lp_buf_byte(&o, ']');
-        book_free(&b); free(all); free(count); api_reply_buf(c, 200, &o); return;
+        return_openings(c, pg, batch.v, total, count, ngames);
+        return;
     }
     if (has_pgns) {
-        char *list[GAMES_MAX]; size_t ngames = api_parse_str_array(body, "pgns", list, GAMES_MAX), total = 0;
-        lp_id *all = malloc(sizeof(lp_id) * (ngames ? ngames : 1) * (GAME_PLIES + 1)); size_t *count = calloc(ngames ? ngames : 1, sizeof(size_t));
-        for (size_t g = 0; g < ngames; g++) { lp_id line; count[g] = game_positions(pg, list[g], NULL, all + total, &line); total += count[g]; free(list[g]); }
-        Book b; if (!book_read(pg, all, (int)total, 0, NULL, &b)) { book_free(&b); free(all); free(count); api_reply_error(c, 500, "tier0", NULL); return; }
-        lp_buf o = { 0 }; size_t at = 0; lp_buf_byte(&o, '[');
-        for (size_t g = 0; g < ngames; g++) { lp_buf_fmt(&o, "%s{\"deepest\":", g ? "," : ""); emit_deepest(&o, &b, all + at, count[g]); lp_buf_byte(&o, '}'); at += count[g]; }
-        lp_buf_byte(&o, ']');
-        book_free(&b); free(all); free(count); api_reply_buf(c, 200, &o); return;
+        size_t *count = lp_zalloc(ngames * sizeof *count);
+        for (size_t g = 0; g < ngames; g++) {
+            lp_id line, *positions;
+            count[g] = game_positions(pg, list[g], NULL, &positions, &line);
+            if (count[g]) {
+                lp_vec_reserve(&batch,batch.n + count[g]);
+                memcpy(batch.v + batch.n, positions, count[g] * sizeof *positions);
+                batch.n += count[g];
+            }
+            lp_free(positions);
+        }
+        lp_free(list);
+        return_openings(c, pg, batch.v, batch.n, count, ngames);
+        return;
     }
-    size_t cap = strlen(body) + 1; char *pgn = malloc(cap), idtext[64]; lp_id line_id, line, *positions = malloc(sizeof(lp_id) * (GAME_PLIES + 1));
+    size_t cap = strlen(body) + 1; char *pgn = malloc(cap), idtext[64]; lp_id line_id, line, *positions = NULL;
     size_t n = 0; int recorded = 0;
-    if (api_jstr(body, "pgn", pgn, cap)) n = game_positions(pg, pgn, NULL, positions, &line);
-    else if (api_jstr(body, "line", idtext, sizeof idtext) && api_valid_id(idtext)) { lp_id_unhex(idtext, &line_id); n = game_positions(pg, NULL, &line_id, positions, &line); recorded = 1; }
-    else { free(pgn); free(positions); api_reply_error(c, 400, "pgn, line, pgns or lines", NULL); return; }
+    if (api_jstr(body, "pgn", pgn, cap)) n = game_positions(pg, pgn, NULL, &positions, &line);
+    else if (api_jstr(body, "line", idtext, sizeof idtext) && api_valid_id(idtext)) { lp_id_unhex(idtext, &line_id); n = game_positions(pg, NULL, &line_id, &positions, &line); recorded = 1; }
+    else { free(pgn); lp_free(positions); api_reply_error(c, 400, "pgn, line, pgns or lines", NULL); return; }
     free(pgn);
-    if (!n) { free(positions); api_reply_error(c, 400, "the game does not replay, or the line is no recorded line", NULL); return; }
-    Book b; if (!book_read(pg, positions, (int)n, 1, recorded ? &line : NULL, &b)) { book_free(&b); free(positions); api_reply_error(c, 500, "tier0", NULL); return; }
+    if (!n) { lp_free(positions); api_reply_error(c, 400, "the game does not replay, or the line is no recorded line", NULL); return; }
+    Book b; if (!book_read(pg, positions, (int)n, 1, recorded ? &line : NULL, &b)) { book_free(&b); lp_free(positions); api_reply_error(c, 500, "tier0", NULL); return; }
     long out = -1; for (size_t i = 1; i < n && out < 0; i++) if (!b.in_book[i]) out = (long)i;     /* the first ply no other recorded line reaches */
     char hex[33]; api_hex_id(&line, hex); lp_buf o = { 0 };
     lp_buf_fmt(&o, "{\"line\":\"%s\",\"plies\":[", hex);
@@ -375,7 +401,7 @@ void on_chess_game_openings(int c, const char *body){
         lp_buf_fmt(&o, "%s{\"ply\":%zu,\"position\":\"%s\",\"openings\":", i ? "," : "", i, hex); emit_openings(&o, &b, (int)i); lp_buf_byte(&o, '}'); }
     lp_buf_cstr(&o, "],\"deepest\":"); emit_deepest(&o, &b, positions, n);
     if (out >= 0) lp_buf_fmt(&o, ",\"out_of_book_at\":%ld}", out); else lp_buf_cstr(&o, ",\"out_of_book_at\":null}");
-    book_free(&b); free(positions); api_reply_buf(c, 200, &o);
+    book_free(&b); lp_free(positions); api_reply_buf(c, 200, &o);
 }
 
 /* ---- the tablebase: a position's verdict, its moves and its best-play line, read from the Syzygy tables

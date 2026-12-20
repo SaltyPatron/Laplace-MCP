@@ -66,8 +66,7 @@ static void term_add(Terms *t, const char *s, size_t at, size_t len) {
     t->text[t->n][l] = 0;
     t->n++;
 }
-static void code_terms(const char *s, Terms *t) {
-    memset(t, 0, sizeof *t);
+static void visit_terms(const char *s, void (*add)(void *,const char *,size_t,size_t), void *t) {
     size_t n = strlen(s);
     if (!TX || !n) return;
     Segs segs = { 0 };
@@ -76,13 +75,18 @@ static void code_terms(const char *s, Terms *t) {
         if (seg_space(s, &segs.v[i])) { i++; continue; }
         size_t j = i, words = 0;
         while (j < segs.n && !seg_space(s, &segs.v[j])) {
-            if (seg_word(s, &segs.v[j])) { term_add(t, s, segs.v[j].at, segs.v[j].len); words++; }
+            if (seg_word(s, &segs.v[j])) { add(t, s, segs.v[j].at, segs.v[j].len); words++; }
             j++;
         }
-        if (j - i > 1 && words) term_add(t, s, segs.v[i].at, segs.v[j - 1].at + segs.v[j - 1].len - segs.v[i].at);
+        if (j - i > 1 && words) add(t, s, segs.v[i].at, segs.v[j - 1].at + segs.v[j - 1].len - segs.v[i].at);
         i = j;
     }
     lp_vec_free(&segs);
+}
+static void file_term(void *t, const char *s, size_t at, size_t len) { term_add(t,s,at,len); }
+static void code_terms(const char *s, Terms *t) {
+    memset(t,0,sizeof *t);
+    visit_terms(s,file_term,t);
 }
 
 /* ---- the query as its own Merkle DAG: every composition the text decomposer makes of it (lp_text_decompose), each
@@ -731,103 +735,96 @@ static int cmp_rerank_item(const void *a, const void *b) {
     return (x->index > y->index) - (x->index < y->index);
 }
 
-void on_rerank(int c, const char *body) {
-    char query[8192] = "";
-    if (!api_jstr(body, "query", query, sizeof query) && !api_jstr(body, "input", query, sizeof query)) {
-        api_http(c, 400, "{\"error\":\"query\"}");
-        return;
+/* Reranking has no file-search bitmask. The request's distinct terms
+ * define the coordinate array. Keep exact local coordinates for missing IDs. */
+static void rank_term(void *context, const char *s, size_t at, size_t len) {
+    lp_idmap *terms = context;
+    lp_ref term = lp_text_decompose(TX, (const uint8_t *)s + at, len, NULL, NULL);
+    *(lp_coord *)lp_idmap_get(terms, &term.id, NULL) = term.c;
+}
+
+static void rank_curve(lp_idmap *terms, lp_idmap *all, const uint8_t *has,
+                       const double *coords, double *out) {
+    for (size_t i = 0; i < lp_idmap_count(terms); i++) {
+        size_t u = (size_t)lp_idmap_find(all, lp_idmap_key(terms,i));
+        if (has[u]) memcpy(out + 4*i, coords + 4*u, 4*sizeof(double));
+        else lp_coord_xyzm(lp_idmap_at(terms,i), out + 4*i);
     }
-    char *docs[256];
-    size_t nd = api_parse_str_array(body, "documents", docs, 256);
-    if (!nd) { api_http(c, 400, "{\"error\":\"documents\"}"); return; }
+}
+
+void on_rerank(int c, const char *body) {
+    const char *query = api_input_text(body,"query");
+    if (!query) query = api_input_text(body,"input");
+    if (!query) { api_reply_error(c,400,"query",NULL); return; }
+    const char **docs;
+    size_t nd = api_parse_str_array(body, "documents", &docs);
+    if (!nd) { api_reply_error(c,400,"documents",NULL); return; }
     int top_n = (int)nd;
-    if (api_jint(body, "top_n", &top_n) && (top_n < 1 || (size_t)top_n > nd)) {
-        for (size_t i = 0; i < nd; i++) free(docs[i]);
-        api_http(c, 400, "{\"error\":\"top_n is from 1 to the number of documents\"}");
+    if (api_jvalue(body,"top_n") && (!api_jint(body,"top_n",&top_n) || top_n < 1 || (size_t)top_n > nd)) {
+        lp_free(docs);
+        api_reply_error(c,400,"top_n is from 1 to the number of documents",NULL);
         return;
     }
     PGconn *pg = api_cc_db(c);
-    if (!pg) { for (size_t i = 0; i < nd; i++) free(docs[i]); return; }
+    if (!pg) { lp_free(docs); return; }
     uint64_t t0 = os_monotonic_ns();
-    Terms q;
-    code_terms(query, &q);
-    double idf[64] = { 0 }, total = 0;
-    if (q.n > 0) {
-        int nsal = 0;
-        LpSalienceRow *sal = salience_of(pg, q.id, q.n, NULL, 0, &nsal);
-        for (int b = 0; b < q.n; b++) idf[b] = 1.0;
-        for (int r = 0; r < nsal; r++) {
-            if (sal[r].ord >= 1 && sal[r].ord <= q.n && sal[r].info_bits > 0.0)
-                idf[sal[r].ord - 1] = sal[r].info_bits;
-        }
-        free(sal);
-        for (int b = 0; b < q.n; b++) total += idf[b];
-    }
-
-    /* Collect all unique term IDs across query + documents for one batched real 4D entity.coord fetch. */
-    Terms *doc_terms = calloc(nd, sizeof *doc_terms);
-    lp_idmap *umap = lp_idmap_new();
-    for (int b = 0; b < q.n; b++) lp_idmap_put(umap, &q.id[b], NULL);
+    lp_idmap *q = lp_idmap_sized(sizeof(lp_coord)), *umap = lp_idmap_new();
+    visit_terms(query,rank_term,q);
+    size_t nq = lp_idmap_count(q), longest = 0;
+    for (size_t b = 0; b < nq; b++) lp_idmap_put(umap,lp_idmap_key(q,b),NULL);
+    lp_idmap **terms = lp_alloc(nd * sizeof *terms);
     for (size_t i = 0; i < nd; i++) {
-        code_terms(docs[i], &doc_terms[i]);
-        for (int k = 0; k < doc_terms[i].n; k++) lp_idmap_put(umap, &doc_terms[i].id[k], NULL);
+        terms[i] = lp_idmap_sized(sizeof(lp_coord));
+        visit_terms(docs[i],rank_term,terms[i]);
+        size_t n = lp_idmap_count(terms[i]);
+        if (n > longest) longest = n;
+        for (size_t j = 0; j < n; j++) lp_idmap_put(umap,lp_idmap_key(terms[i],j),NULL);
     }
     size_t nu = lp_idmap_count(umap);
-    double *ucoords = calloc(nu ? nu * 4u : 4u, sizeof(double));
-    uint8_t *uhas = calloc(nu ? nu : 1u, 1);
-    if (nu > 0) coords_of(pg, lp_idmap_keys(umap), (int)nu, ucoords, uhas);
-
-    double qcurve[64 * 4];
-    size_t qclen = 0;
-    for (int b = 0; b < q.n; b++) {
-        int64_t u = lp_idmap_find(umap, &q.id[b]);
-        if (u >= 0 && uhas[u]) {
-            memcpy(qcurve + qclen * 4u, ucoords + (size_t)u * 4u, 32);
-            qclen++;
-        } else {
-            lp_ref r;
-            if (api_name_entity(q.text[b], &r, NULL, 0, NULL)) {
-                lp_coord_xyzm(&r.c, qcurve + qclen * 4u);
-                qclen++;
-            }
-        }
+    if (nu > INT_MAX) {
+        for (size_t i = 0; i < nd; i++) lp_idmap_free(terms[i]);
+        lp_idmap_free(q); lp_idmap_free(umap); lp_free(terms); lp_free(docs);
+        api_reply_error(c,400,"term count exceeds coordinate ordinal range",NULL);
+        return;
     }
-
-    RerankItem *items = calloc(nd, sizeof *items);
-    double dcurve[64 * 4];
+    double *idf = lp_alloc((nq ? nq : 1) * sizeof *idf), total = 0.0;
+    if (nq) {
+        int nsal = 0;
+        LpSalienceRow *sal = salience_of(pg,lp_idmap_keys(q),(int)nq,NULL,0,&nsal);
+        for (size_t b = 0; b < nq; b++) idf[b] = 1.0;
+        for (int r = 0; r < nsal; r++)
+            if (sal[r].ord >= 1 && (size_t)sal[r].ord <= nq && sal[r].info_bits > 0.0)
+                idf[sal[r].ord - 1] = sal[r].info_bits;
+        free(sal);
+        for (size_t b = 0; b < nq; b++) total += idf[b];
+    }
+    double *coords = lp_alloc((nu ? nu : 1)*4*sizeof(double));
+    uint8_t *has = lp_zalloc(nu ? nu : 1);
+    if (nu) coords_of(pg,lp_idmap_keys(umap),(int)nu,coords,has);
+    double *qc = lp_alloc((nq ? nq : 1)*4*sizeof(double));
+    double *dc = lp_alloc((longest ? longest : 1)*4*sizeof(double));
+    rank_curve(q,umap,has,coords,qc);
+    RerankItem *items = lp_alloc(nd * sizeof *items);
     for (size_t i = 0; i < nd; i++) {
-        const Terms *d = &doc_terms[i];
+        lp_idmap *d = terms[i];
         items[i] = (RerankItem){ (uint32_t)i, 0, 0.0, INFINITY, strlen(docs[i]) };
-        for (int b = 0; b < q.n; b++)
-            for (int k = 0; k < d->n; k++)
-                if (!memcmp(q.id[b].b, d->id[k].b, 16)) { items[i].shared++; items[i].score += idf[b]; break; }
-        if (total > 0.0) items[i].score /= total;
-
-        size_t dclen = 0;
-        for (int k = 0; k < d->n; k++) {
-            int64_t u = lp_idmap_find(umap, &d->id[k]);
-            if (u >= 0 && uhas[u]) {
-                memcpy(dcurve + dclen * 4u, ucoords + (size_t)u * 4u, 32);
-                dclen++;
-            } else {
-                lp_ref r;
-                if (api_name_entity(d->text[k], &r, NULL, 0, NULL)) {
-                    lp_coord_xyzm(&r.c, dcurve + dclen * 4u);
-                    dclen++;
-                }
+        for (size_t b = 0; b < nq; b++)
+            if (lp_idmap_find(d,lp_idmap_key(q,b)) >= 0) {
+                items[i].shared++;
+                items[i].score += idf[b];
             }
-        }
-        if (qclen >= 1u && dclen >= 1u) {
-            double fd = lp_frechet4(qcurve, qclen, dcurve, dclen);
+        if (total > 0.0) items[i].score /= total;
+        if (nq && lp_idmap_count(d)) {
+            rank_curve(d,umap,has,coords,dc);
+            double fd = lp_frechet4(qc,nq,dc,lp_idmap_count(d));
             if (isfinite(fd) && fd >= 0.0) items[i].frechet4d = fd;
         }
-        free(docs[i]);
+        lp_idmap_free(d);
     }
-    free(doc_terms);
-    lp_idmap_free(umap);
-    free(ucoords);
-    free(uhas);
-
+    lp_free(docs); lp_free(terms); lp_free(qc); lp_free(dc);
+    lp_free(coords); lp_free(has); lp_free(idf);
+    lp_idmap_free(q); lp_idmap_free(umap);
+    /* Every document competes before the requested output count is applied. */
     lp_sort(items, nd, sizeof *items, cmp_rerank_item);
     size_t shown = (size_t)top_n < nd ? (size_t)top_n : nd;
     double ms = (double)(os_monotonic_ns() - t0) / 1e6;
@@ -840,6 +837,6 @@ void on_rerank(int c, const char *body) {
         else lp_buf_cstr(&out, "null}");
     }
     lp_buf_cstr(&out, "]}");
-    free(items);
+    lp_free(items);
     api_reply_buf(c, 200, &out);
 }

@@ -14,6 +14,8 @@ requests = [
     {'jsonrpc':'2.0','id':4,'method':'tools/call','params':{'name':'search','arguments':{'id':'f040f1c29f98d0f5d1bd7f265ac2e1de'}}},
     {'jsonrpc':'2.0','id':5,'method':'tools/call','params':{'name':'embeddings','arguments':{'input':'literal "id":99, {"input":"different"}\tend'}}},
     {'jsonrpc':'2.0','id':6,'method':'tools/call','params':{'name':'embeddings','arguments':{'input':'z'*256}}},
+    {'jsonrpc':'2.0','id':7,'method':'tools/call','params':{'name':'embeddings','arguments':{'input':['a']*256+['b']}}},
+    {'jsonrpc':'2.0','id':8,'method':'tools/call','params':{'name':'embeddings','arguments':{'input':['a']*256+[False]}}},
 ]
 # The first representation escapes UTF-16 surrogate pairs, the second carries
 # UTF-8 directly. Both go through the real MCP transport and Native decomposer.
@@ -37,6 +39,10 @@ assert not last['isError'] and literal!=a
 bounded,long_word=content(5)
 assert not bounded['isError'],long_word
 record=long_word['data'][0]
-assert record['tier']==1 and record['parts_total']==256 and not record['parts_complete'],record
-assert len(record['parts'])==64 and len(set(record['parts']))==1,record
+assert record['tier']==1 and record['parts_total']==256 and record['parts_complete'],record
+assert len(record['parts'])==256 and len(set(record['parts']))==1,record
+batch,values=content(6)
+assert not batch['isError'] and len(values['data'])==257
+assert values['data'][-1]['index']==256 and values['data'][-1]['id']!=values['data'][0]['id']
+assert responses[7]['result']['isError'], 'malformed last input must reject the entire batch'
 print('JSON-RPC IDs and arguments are separate; escaped/direct Unicode agree; canonical ID reaches the database reader; quoted field names stay content')

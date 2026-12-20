@@ -12,7 +12,7 @@ def main() -> int:
         return 2
     lpm = sys.argv[1]
     long_id = "x" * 200
-    over_512_pgns = ["1. e4 e5"] * 513
+    invalid_batch = ["1. e4 e5"] * 512 + [False]
     requests = [
         {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "9999-01-01"}},
         {"jsonrpc": "2.0", "id": 10, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
@@ -25,7 +25,7 @@ def main() -> int:
         {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "chess_play", "arguments": {"movetime_ms": 1}}},
         {"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "chess_play", "arguments": {"moves": "e2e4"}}},
         {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "chess_game_openings", "arguments": {"pgn": "1. e4", "line": "0" * 32}}},
-        {"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "chess_game_openings", "arguments": {"pgns": over_512_pgns}}},
+        {"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "chess_game_openings", "arguments": {"pgns": invalid_batch}}},
         {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "file_outline", "arguments": {"path": "a.c", "file": "0" * 32}}},
         {"jsonrpc": "2.0", "id": 13, "method": "tools/call", "params": {"name": "file_outline", "arguments": {"file": "0" * 32, "relations": []}}},
         {"jsonrpc": "2.0", "id": 14, "method": "tools/call", "params": {"name": "file_outline", "arguments": {"file": "0" * 32, "relations": ["declared identifier", False]}}},
@@ -68,7 +68,9 @@ def main() -> int:
     assert by_id[5]["result"]["isError"] is True
     assert by_id[6]["result"]["isError"] is True
     assert by_id[7]["result"]["isError"] is True
+    assert "maxItems" not in tools["chess_game_openings"]["inputSchema"]["properties"]["pgns"]
     assert by_id[8]["result"]["isError"] is True
+    assert "array of games" in by_id[8]["result"]["content"][0]["text"]
     assert by_id[9]["result"]["isError"] is True
     assert tools["file_outline"]["inputSchema"]["properties"]["relations"]["items"]["type"] == "string"
     for case in (13, 14):
@@ -89,6 +91,8 @@ def main() -> int:
     emb_long = json.loads(by_id[12]["result"]["content"][0]["text"])
     assert by_id[12]["result"]["isError"] is False
     assert len(emb_long["data"]) == 1
+    row = emb_long["data"][0]
+    assert row["parts_complete"] and len(row["parts"]) == row["parts_total"] == 599
 
     print(f"mcp-protocol: ok ({len(lines)} JSON-RPC checks, {len(tools)} tools)")
     return 0

@@ -1,33 +1,45 @@
 #define _GNU_SOURCE
 #include "api_internal.h"
 
+/* Native reports the full decomposition length even when no output is
+ * requested. Size the copy from that count, including repeated positions. */
+static lp_ref *all_parts(const char *text, lp_ref *root, size_t *n) {
+    if (!api_name_entity(text, root, NULL, 0, n) || !*n) return NULL;
+    lp_ref *parts = lp_alloc(sizeof *parts * *n);
+    size_t written = 0;
+    if (!api_name_entity(text, root, parts, *n, &written) || written != *n) {
+        lp_free(parts);
+        return NULL;
+    }
+    return parts;
+}
+
 void on_embeddings(int c, const char *body) {
-    char text[8192];
     uint64_t t0 = os_monotonic_ns();
-    char *inputs[256];
-    size_t ni = api_parse_str_array(body, "input", inputs, 256);
-    if (!ni) ni = api_parse_str_array(body, "inputs", inputs, 256);
-    if (!ni) {
-        if (!api_jstr(body, "input", text, sizeof text) || !text[0]) {
-            api_http(c, 400, "{\"error\":\"input\"}");
-            return;
-        }
-        inputs[0] = strdup(text);
+    const char *single = api_input_text(body, "input");
+    const char **inputs = NULL;
+    size_t ni;
+    if (single) {
+        inputs = lp_alloc(sizeof *inputs);
+        inputs[0] = single;
         ni = 1;
+    } else {
+        ni = api_parse_str_array(body, api_jvalue(body,"input") ? "input" : "inputs", &inputs);
+        if (!ni) { api_reply_error(c, 400, "input", NULL); return; }
     }
     lp_buf out = { 0 };
     lp_buf_cstr(&out, "{\"object\":\"list\",\"model\":\"laplace\",\"data\":[");
     for (size_t i = 0; i < ni; i++) {
-        lp_ref trunk, parts[64];
+        lp_ref trunk;
         size_t np = 0;
-        if (!api_name_entity(inputs[i], &trunk, parts, 64, &np)) {
-            for (size_t k = i; k < ni; k++) free(inputs[k]);
+        lp_ref *parts = all_parts(inputs[i], &trunk, &np);
+        if (!parts) {
+            lp_free(inputs);
             lp_buf_free(&out);
             api_http(c, 500, "{\"error\":\"tier0\"}");
             return;
         }
         size_t total_parts = np;
-        if (np > 64) np = 64;
         char id[33];
         api_hex_id(&trunk.id, id);
         lp_buf_fmt(&out, "%s{\"object\":\"embedding\",\"index\":%zu,\"embedding\":", i ? "," : "", i);
@@ -37,8 +49,9 @@ void on_embeddings(int c, const char *body) {
         lp_buf_fmt(&out, ",\"hilbert\":\"%016llx\",\"parts\":[", (unsigned long long)lp_hilbert4(&trunk.c));
         api_parts_json(parts, np, &out);
         lp_buf_fmt(&out, "],\"parts_total\":%zu,\"parts_complete\":%s}", total_parts, total_parts == np ? "true" : "false");
-        free(inputs[i]);
+        lp_free(parts);
     }
+    lp_free(inputs);
     double ms = (double)(os_monotonic_ns() - t0) / 1e6;
     lp_buf_fmt(&out, "],\"usage\":{\"prompt_tokens\":%zu,\"total_tokens\":%zu},\"ms\":{\"identity\":%.3f}}", ni, ni, ms);
     api_reply_buf(c, 200, &out);
@@ -226,12 +239,14 @@ static void emit_down(lp_buf *b, const Down *d, int fan) {
 }
 
 void on_search(int c, const char *body) {
-    char text[8192], idbuf[64];
-    lp_ref trunk, parts[64];
+    const char *text = api_input_text(body,"input");
+    char idbuf[64];
+    lp_ref trunk, *parts = NULL;
     size_t np = 0;
     uint64_t t0 = os_monotonic_ns();
-    if (api_jstr(body, "input", text, sizeof text) && text[0]) {
-        if (!api_name_entity(text, &trunk, parts, 64, &np)) {
+    if (text) {
+        parts = all_parts(text,&trunk,&np);
+        if (!parts) {
             api_http(c, 500, "{\"error\":\"tier0\"}");
             return;
         }
@@ -244,46 +259,54 @@ void on_search(int c, const char *body) {
         return;
     }
     size_t total_parts=np;
-    if(np>64)np=64;
+    if (np > INT_MAX) {
+        lp_free(parts); api_reply_error(c,400,"input exceeds tier ordinal range",NULL); return;
+    }
     double id_ms = (double)(os_monotonic_ns() - t0) / 1e6;
     PGconn *pg=api_db();
     if(!pg){
+        lp_free(parts);
         api_reply_error(c,503,"database",api_db_error());
         return;
     }
     int fan = 0;
-    if (api_jvalue(body, "fan") && (!api_jint(body, "fan", &fan) || fan < 0 || fan > 65536)) {
-        api_http(c, 400, "{\"error\":\"fan must be an integer between 0 and 65536\"}");
+    if (api_jvalue(body, "fan") && (!api_jint(body, "fan", &fan) || fan < 0)) {
+        lp_free(parts);
+        api_http(c, 400, "{\"error\":\"fan must be a nonnegative integer\"}");
         return;
     }
     int text_input=np>0;
     if(!text_input){lp_id_unhex(idbuf,&trunk.id);api_hex_id(&trunk.id,idbuf);}
     const lp_tier0_record *cached=lp_highway_find(api_view_highway(),&trunk.id);
     int64_t codepoint=lp_tier0_codepoint(T0,&trunk.id);
-    if(!text_input && codepoint>=0){trunk=lp_ref_atom(T0,(uint32_t)codepoint);parts[0]=trunk;np=total_parts=1;}
+    if(!text_input && codepoint>=0){trunk=lp_ref_atom(T0,(uint32_t)codepoint);parts=lp_alloc(sizeof *parts);parts[0]=trunk;np=total_parts=1;}
     else if(!text_input && cached){
-        if(!lp_highway_decompose(api_view_highway(),TX,&trunk.id,NULL,NULL,&trunk,parts,64,&total_parts)){
+        if (!lp_highway_decompose(api_view_highway(),TX,&trunk.id,NULL,NULL,&trunk,NULL,0,&np) || np > INT_MAX) {
+            api_reply_error(c,503,"invalid highway components",NULL); return;
+        }
+        parts=lp_alloc(sizeof *parts * np);
+        if(!lp_highway_decompose(api_view_highway(),TX,&trunk.id,NULL,NULL,&trunk,parts,np,&total_parts) || total_parts!=np){
+            lp_free(parts);
             api_http(c,503,"{\"error\":\"Highway components disagree with canonical content\"}");return;
         }
-        np=total_parts>64?64:total_parts;
     }
     Args sa={0};arg_ids(&sa,&trunk.id,1);
     char err[512];
     PGresult *entity_row=db_call_try(pg,LP_SQL_ENTITIES_TIER_MASK,&sa,err,sizeof err);
-    if(!entity_row){args_free(&sa);api_http(c,503,"{\"error\":\"entity\"}");return;}
+    if(!entity_row){lp_free(parts);args_free(&sa);api_http(c,503,"{\"error\":\"entity\"}");return;}
     int recorded=PQntuples(entity_row)?(int)col_i16(entity_row,0,0):-1;
     if(!np && recorded>=0)trunk.tier=(uint8_t)recorded;
     t0=os_monotonic_ns();int nh=0;
-    /* Cache membership supplies canonical content, never observations. Read
-     * reverse references from PostgreSQL with a hub cap so high-fanout hubs
-     * (e.g. universal-dependencies POS tags or Tier-0 scalars) return in ms. */
-    int hold_cap = fan > 4096 ? fan : 4096;
+    /* The endpoint returns actual totals and ranks qualified claims. A
+     * holder overflow sentinel cannot supply either. Apply display fan only
+     * after counting and ranking, including for child occurrences. */
+    int hold_cap = -1;
     int root_hub[2] = { 0, 0 };
     Hold *h=holds_capped(pg,&trunk.id,1,hold_cap,1,3,root_hub,&nh);
     PGresult *self=db_call_try(pg,LP_SQL_PHYSICALITIES_BY_ID,&sa,err,sizeof err);
     args_free(&sa);
     if(!self){
-        PQclear(entity_row);holds_free(h,nh);api_reply_error(c,503,"physicality",err);return;
+        lp_free(parts);PQclear(entity_row);holds_free(h,nh);api_reply_error(c,503,"physicality",err);return;
     }
     /* Who said this ID and every claim that holds it: a walk up the containment from them (the engine's attested). */
     int nclaim = 0;
@@ -301,7 +324,8 @@ void on_search(int c, const char *body) {
     if (np) {
         ndown = (int)np;
         down = calloc((size_t)ndown, sizeof *down);
-        lp_id ids[64];int stored[64];
+        lp_id *ids=lp_alloc(sizeof *ids * np);
+        int *stored=lp_alloc(sizeof *stored * np);
         for(int i=0;i<ndown;i++)ids[i]=parts[i].id;
         tiers_of(pg,ids,ndown,stored);
         for (int i = 0; i < ndown; i++) {
@@ -312,6 +336,7 @@ void on_search(int c, const char *body) {
             down[i].have_c = 1;
             down[i].c = parts[i].c;
         }
+        lp_free(ids);lp_free(stored);
     } else if (PQntuples(self) > 0) {
         const uint8_t *pw = (const uint8_t *)PQgetvalue(self, 0, 0);
         int plen = PQgetlength(self, 0, 0);
@@ -510,9 +535,8 @@ void on_search(int c, const char *body) {
             lp_path_ids(h[i].path,(size_t)h[i].path_len,ids,count);
             for(size_t k=0;k<count;k++)lp_idmap_put(names,ids+k,NULL);
             free(ids);
-            if(lp_idmap_count(names)>=1024)break;
         }
-        size_t count=lp_idmap_count(names);if(count>1024)count=1024;
+        size_t count=lp_idmap_count(names);
         const lp_id *ids=lp_idmap_keys(names);Reader *rd=reader_new(pg);
         reader_prefetch(rd,ids,count,240);
         if(PQntuples(self)>0){
@@ -530,7 +554,7 @@ void on_search(int c, const char *body) {
             lp_buf_fmt(&out,"%s{\"id\":\"%s\",\"text\":",i?",":"",hex);
             lp_json_str(&out,value,strlen(value));lp_buf_byte(&out,'}');free(value);
         }
-        lp_buf_fmt(&out,"],\"labels_complete\":%s",lp_idmap_count(names)<=1024?"true":"false");
+        lp_buf_fmt(&out,"],\"labels_complete\":%s","true");
         reader_free(rd);lp_idmap_free(names);free(claim_wanted);
     }
     lp_buf_byte(&out,'}');
@@ -540,35 +564,40 @@ void on_search(int c, const char *body) {
     free(cids);
     free(order);
     holds_free(h, nh);
+    lp_free(parts);
     downs_free(down, ndown);
     api_reply_buf(c, 200, &out);
 }
 void on_forward(int c, const char *body) {
-    char text[8192];
-    if (!api_jstr(body, "input", text, sizeof text) || !text[0]) {
+    const char *text = api_input_text(body,"input");
+    if (!text) {
         api_http(c, 400, "{\"error\":\"input\"}");
         return;
     }
-    lp_ref trunk, parts[256];
+    lp_ref trunk;
     size_t np = 0;
-    if (!api_name_entity(text, &trunk, parts, 256, &np) || !np) {
+    lp_ref *parts = all_parts(text, &trunk, &np);
+    if (!parts) {
         api_http(c, 500, "{\"error\":\"tier0\"}");
         return;
     }
-    if (np > 256) np = 256;
     PGconn *pg = api_db();
     if (!pg) {
+        lp_free(parts);
         api_reply_error(c, 503, "database", api_db_error());
         return;
     }
-    lp_id pids[256];
+    lp_id *pids = lp_alloc(sizeof *pids * np);
     for (size_t i = 0; i < np; i++) pids[i] = parts[i].id;
     Args a = { 0 };
     arg_ids(&a, pids, np);
+    lp_free(parts);
+    arg_i64(&a, -1); /* This endpoint promises all contiguous segments and continuations. */
     char id[33], err[512];
     api_hex_id(&trunk.id, id);
     uint64_t t0 = os_monotonic_ns();
-    PGresult *r = db_call_try(pg, LP_SQL_FORWARD_MCP, &a, err, sizeof err);
+    PGresult *r = db_call_try(pg, LP_SQL_FORWARD, &a, err, sizeof err);
+    lp_free(pids);
     args_free(&a);
     if (!r) {
         api_reply_error(c, 500, "forward", err);
@@ -596,39 +625,39 @@ void on_forward(int c, const char *body) {
     api_reply_buf(c, 200, &out);
 }
 
+static double *shape_coords(PGconn *pg, const lp_ref *parts, size_t n) {
+    double *coords = lp_alloc(n * 4 * sizeof *coords);
+    lp_id *ids = lp_alloc(n * sizeof *ids);
+    uint8_t *has = lp_zalloc(n);
+    for (size_t i = 0; i < n; i++) ids[i] = parts[i].id;
+    coords_of(pg, ids, (int)n, coords, has);
+    for (size_t i = 0; i < n; i++)
+        if (!has[i]) lp_coord_xyzm(&parts[i].c, coords + 4*i);
+    lp_free(ids);
+    lp_free(has);
+    return coords;
+}
+
 void on_shape(int c, const char *body) {
-    char a[8192], b[8192];
-    if (!api_jstr(body, "input", a, sizeof a) || !api_jstr(body, "other", b, sizeof b) || !a[0] || !b[0]) {
-        api_http(c, 400, "{\"error\":\"input and other\"}");
-        return;
-    }
-    lp_ref ta, tb, pa[256], pb[256];
+    const char *a = api_input_text(body, "input"), *b = api_input_text(body, "other");
+    if (!a || !b) { api_reply_error(c, 400, "input and other", NULL); return; }
+    PGconn *pg = api_db();
+    if (!pg) { api_reply_error(c, 503, "database", api_db_error()); return; }
+    lp_ref ta, tb;
     size_t na = 0, nb = 0;
-    if (!api_name_entity(a, &ta, pa, 256, &na) || !api_name_entity(b, &tb, pb, 256, &nb)) {
-        api_http(c, 500, "{\"error\":\"tier0\"}");
+    lp_ref *pa = all_parts(a, &ta, &na), *pb = all_parts(b, &tb, &nb);
+    if (!pa || !pb || na > INT_MAX || nb > INT_MAX) {
+        lp_free(pa); lp_free(pb);
+        api_reply_error(c, 500, "shape decomposition or coordinate ordinal overflow", NULL);
         return;
     }
-    if (na > 256) na = 256;
-    if (nb > 256) nb = 256;
     char ida[33], idb[33];
     api_hex_id(&ta.id, ida);
     api_hex_id(&tb.id, idb);
-    PGconn *pg = api_db();
-    if (!pg) {
-        api_reply_error(c, 503, "database", api_db_error());
-        return;
-    }
-    lp_id idsa[256], idsb[256];
-    double ca[256 * 4], cb[256 * 4];
-    uint8_t hasa[256] = { 0 }, hasb[256] = { 0 };
-    for (size_t i = 0; i < na; i++) idsa[i] = pa[i].id;
-    for (size_t i = 0; i < nb; i++) idsb[i] = pb[i].id;
     uint64_t t0 = os_monotonic_ns();
-    if (na) coords_of(pg, idsa, (int)na, ca, hasa);
-    if (nb) coords_of(pg, idsb, (int)nb, cb, hasb);
-    for (size_t i = 0; i < na; i++) if (!hasa[i]) lp_coord_xyzm(&pa[i].c, ca + i * 4);
-    for (size_t i = 0; i < nb; i++) if (!hasb[i]) lp_coord_xyzm(&pb[i].c, cb + i * 4);
-    double dist = (na && nb) ? lp_frechet4(ca, na, cb, nb) : NAN;
+    double *ca = shape_coords(pg, pa, na), *cb = shape_coords(pg, pb, nb);
+    double dist = lp_frechet4(ca, na, cb, nb);
+    lp_free(pa); lp_free(pb); lp_free(ca); lp_free(cb);
     double ms = (double)(os_monotonic_ns() - t0) / 1e6;
     char dstr[64], out[512];
     if (isfinite(dist)) snprintf(dstr, sizeof dstr, "%.17g", dist);
