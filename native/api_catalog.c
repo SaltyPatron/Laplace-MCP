@@ -14,69 +14,58 @@ static int is_log_cmp(const void *a, const void *b) {
     return x->mtime < y->mtime ? 1 : x->mtime > y->mtime ? -1 : strcmp(x->name, y->name);
 }
 static void is_logs(lp_buf *o, const char *dir, const char *unset, const char *want, int run);
-void on_ingest_status(int c, const char *body) {
-    char want[512] = "";
-    api_jstr(body, "source", want, sizeof want);
-    PGconn *pg = api_cc_db(c);
-    if (!pg) return;
-    uint64_t t0 = os_monotonic_ns();
+/* The server resolves the whole registry with one batched path traversal.
+ * 'parts' here excludes the record, as specified by ingest_status. Readings
+ * count registrations sharing a record, never testimony or completed runs. */
+static int append_sources(int c, PGconn *pg, lp_buf *out, const char *want, int details) {
     char err[512];
-    PGresult *r = db_call_try(pg, LP_SQL_WITNESS_TRUST_ORDERED, NULL, err, sizeof err);
+    PGresult *r = db_call_try(pg, LP_SQL_WITNESSES_NAMED, NULL, err, sizeof err);
     if (!r) {
         api_reply_error(c, 500, "witness", err);
-        return;
+        return 0;
     }
-    Reader *rd = reader_new(pg);
-    int nw = PQntuples(r);
-    size_t cap = (size_t)1 << 20;
-    lp_id *kid = malloc(sizeof(lp_id) * cap), *recs = calloc((size_t)nw + 1, sizeof(lp_id));
-    size_t *nfiles = calloc((size_t)nw + 1, sizeof(size_t));
-    if (!kid || !recs || !nfiles) {
-        free(kid); free(recs); free(nfiles);
-        reader_free(rd);
-        PQclear(r);
-        api_reply_error(c, 500, "out of memory", NULL);
-        return;
-    }
-    for (int i = 0; i < nw; i++) {
-        lp_id id;
-        memcpy(id.b, PQgetvalue(r, i, 0), 16);
-        size_t m = reader_parts(rd, &id, kid, cap);
-        if (m) recs[i] = kid[0];
-        nfiles[i] = m;
-    }
-    lp_buf out = { 0 };
-    lp_buf_cstr(&out, "{\"database\":");
-    lp_json_str(&out, PQdb(pg), strlen(PQdb(pg)));
-    lp_buf_cstr(&out, ",\"sources\":[");
+    lp_buf_cstr(out, "{\"database\":");
+    lp_json_str(out, PQdb(pg), strlen(PQdb(pg)));
+    lp_buf_cstr(out, ",\"sources\":[");
     int shown = 0;
-    for (int i = 0; i < nw; i++) {
-        lp_id id;
-        memcpy(id.b, PQgetvalue(r, i, 0), 16);
+    for (int i = 0; i < PQntuples(r); i++) {
+        const char *name = col_str(r, i, 4);
+        if (want && *want && strcmp(want, name)) continue;
+        char hex[33];
+        api_hex_id(col_id(r, i, 0), hex);
         double trust;
         uint64_t tb = lp_be(PQgetvalue(r, i, 1), 8);
-        memcpy(&trust, &tb, 8);
-        if (want[0]) {                                  /* the whole name, not the shown 200 bytes of it */
-            char *whole = nfiles[i] ? reader_text(rd, &recs[i], (size_t)1 << 16) : strdup("");
-            int same = !strcmp(whole, want);
-            free(whole);
-            if (!same) continue;
+        memcpy(&trust, &tb, sizeof trust);
+        lp_buf_fmt(out, "%s{\"id\":\"%s\",\"name\":", shown++ ? "," : "", hex);
+        lp_json_str(out, name, (size_t)PQgetlength(r, i, 4));
+        lp_buf_fmt(out, ",\"trust\":%.17g", trust);
+        if (details) {
+            int64_t parts = col_i64(r, i, 5);
+            lp_buf_fmt(out, ",\"parts\":%" PRId64 ",\"readings\":%" PRId64,
+                       parts > 0 ? parts - 1 : 0, col_i64(r, i, 6));
         }
-        char *nm = nfiles[i] ? reader_text(rd, &recs[i], 200) : strdup("");
-        int readings = 0;
-        for (int k = 0; k < nw; k++) if (nfiles[k] && !memcmp(recs[k].b, recs[i].b, 16)) readings++;
-        char idh[33];
-        api_hex_id(&id, idh);
-        lp_buf_fmt(&out, "%s{\"id\":\"%s\",\"name\":", shown++ ? "," : "", idh);
-        lp_json_str(&out, nm, strlen(nm));
-        lp_buf_fmt(&out, ",\"trust\":%.3f,\"parts\":%zu%s,\"readings\":%d}", trust, nfiles[i] ? nfiles[i] - 1 : 0, nfiles[i] >= cap ? ",\"parts_cut\":true" : "", readings);
-        free(nm);
+        lp_buf_byte(out, '}');
     }
     PQclear(r);
-    free(kid);
-    free(recs);
-    free(nfiles);
-    reader_free(rd);
+    return 1;
+}
+
+void on_ingest_status(int c, const char *body) {
+    PGconn *pg = api_cc_db(c);
+    if (!pg) return;
+    size_t size = body ? strlen(body) + 1 : 1;
+    char *want = calloc(size, 1);
+    if (!want) { api_reply_error(c, 500, "out of memory", NULL); return; }
+    if (body && api_jvalue(body, "source") && !api_jstr(body, "source", want, size)) {
+        free(want);
+        api_reply_error(c, 400, "source must be a string", NULL);
+        return;
+    }
+    uint64_t t0 = os_monotonic_ns();
+    lp_buf out = { 0 };
+    if (!append_sources(c, pg, &out, want, 1)) { free(want); return; }
+    char err[512];
+    PGresult *r;
     lp_buf_cstr(&out, "],\"activity\":[");
     r = db_call_try(pg, LP_SQL_MCP_ACTIVITY, NULL, err, sizeof err);
     if (r) {
@@ -133,13 +122,45 @@ void on_ingest_status(int c, const char *body) {
     }
     os_list_free(&names);
     lp_buf_fmt(&out, ",\"ms\":%.3f}", (double)(os_monotonic_ns() - t0) / 1e6);
+    free(want);
     api_reply_buf(c, 200, &out);
 }
 
-/* The *.log files of one directory, newest first (20), each with its last line; a run's steps also carry the exit
+/* The *.log files of one directory, newest first, each with its last line; a run's steps also carry the exit
  * status their .exit file holds, null while the step has not ended (or was cut off before it wrote one). A directory
  * that cannot be read says so instead of being left out. */
 static pthread_mutex_t gm_mu = PTHREAD_MUTEX_INITIALIZER;
+
+/* Grow the read window only while the last nonempty line starts before it.
+ * Keep whole UTF-8 sequences. Report a concurrent shrink or read failure. */
+static void append_last_line(lp_buf *out, const char *path, int64_t bytes) {
+    FILE *file = fopen(path, "rb");
+    char *data = NULL;
+    size_t window = BUFSIZ;
+    while (file && bytes >= 0) {
+        size_t n = (uint64_t)bytes < window ? (size_t)bytes : window;
+        char *next = realloc(data, n ? n : 1);
+        if (!next) break;
+        data = next;
+        if (os_fseek64(file, bytes - (int64_t)n, SEEK_SET) ||
+            fread(data, 1, n, file) != n) break;
+        size_t end = n;
+        while (end && (data[end-1] == '\n' || data[end-1] == '\r')) --end;
+        size_t first = end;
+        while (first && data[first-1] != '\n' && data[first-1] != '\r') --first;
+        if (first || n == (uint64_t)bytes) {
+            lp_json_str(out, data + first, end - first);
+            free(data);
+            fclose(file);
+            return;
+        }
+        if (window > SIZE_MAX / 2) break;
+        window *= 2;
+    }
+    if (file) fclose(file);
+    free(data);
+    lp_buf_cstr(out, "null,\"read_error\":true");
+}
 static void is_logs(lp_buf *o, const char *dir, const char *unset, const char *want, int run) {
     os_list names = { 0 };
     if (!dir[0]) {
@@ -173,23 +194,9 @@ static void is_logs(lp_buf *o, const char *dir, const char *unset, const char *w
         lp_buf_cstr(o, "{\"dir\":");
         lp_json_str(o, dir, strlen(dir));
         lp_buf_fmt(o, ",\"%s\":[", run ? "steps" : "runs");
-        for (size_t k = 0; k < logs.n && k < 20; k++) {
-            char fp[4400], tail[4097] = "", when[32];
+        for (size_t k = 0; k < logs.n; k++) {
+            char fp[4400], when[32];
             snprintf(fp, sizeof fp, "%s/%s.log", dir, logs.v[k].name);
-            FILE *f = fopen(fp, "rb");
-            if (f) {
-                long sz = logs.v[k].bytes > 4096 ? 4096 : (long)logs.v[k].bytes;
-                fseek(f, -sz, SEEK_END);
-                size_t got = fread(tail, 1, (size_t)sz, f);
-                tail[got] = 0;
-                fclose(f);
-            }
-            size_t tl = strlen(tail);
-            while (tl && (tail[tl - 1] == '\n' || tail[tl - 1] == '\r' || tail[tl - 1] == ' ')) tail[--tl] = 0;
-            char *last = strrchr(tail, '\n');
-            last = last ? last + 1 : tail;
-            if (strlen(last) > 240) last[240] = 0;
-            for (char *p = last; *p; p++) if ((unsigned char)*p < 0x20 && *p != '\t') *p = ' ';
             struct tm tmv;
             pthread_mutex_lock(&gm_mu);
             struct tm *gmt = gmtime(&logs.v[k].mtime);
@@ -199,7 +206,7 @@ static void is_logs(lp_buf *o, const char *dir, const char *unset, const char *w
             lp_buf_fmt(o, "%s{\"source\":", k ? "," : "");
             lp_json_str(o, logs.v[k].name, strlen(logs.v[k].name));
             lp_buf_fmt(o, ",\"modified\":\"%s\",\"bytes\":%lld,\"last\":", when, logs.v[k].bytes);
-            lp_json_str(o, last, strlen(last));
+            append_last_line(o, fp, logs.v[k].bytes);
             if (run) {
                 char status[32] = "";
                 snprintf(fp, sizeof fp, "%s/%s.exit", dir, logs.v[k].name);
@@ -257,35 +264,9 @@ void on_sources(int c, const char *body) {
     PGconn *pg = api_db();
     if (!pg) { api_http(c, 503, "{\"error\":\"database\"}"); return; }
     char err[512];
-    PGresult *r = db_call_try(pg, LP_SQL_WITNESS_TRUST_ORDERED, NULL, err, sizeof err);
-    if (!r) {
-        api_reply_error(c, 500, "witness", err);
-        return;
-    }
-    Reader *rd = reader_new(pg);
     lp_buf out = { 0 };
-    lp_buf_cstr(&out, "{\"database\":");
-    lp_json_str(&out, PQdb(pg), strlen(PQdb(pg)));
-    lp_buf_cstr(&out, ",\"sources\":[");
-    for (int i = 0; i < PQntuples(r); i++) {
-        lp_id id;
-        memcpy(id.b, PQgetvalue(r, i, 0), 16);
-        double trust;
-        uint64_t tb = lp_be(PQgetvalue(r, i, 1), 8);
-        memcpy(&trust, &tb, 8);
-        lp_id first[2];
-        size_t m = reader_parts(rd, &id, first, 2);
-        char *nm = m ? reader_text(rd, &first[0], 200) : strdup("");
-        char idh[33];
-        api_hex_id(&id, idh);
-        lp_buf_fmt(&out, "%s{\"id\":\"%s\",\"name\":", i ? "," : "", idh);
-        lp_json_str(&out, nm, strlen(nm));
-        lp_buf_fmt(&out, ",\"trust\":%.3f}", trust);
-        free(nm);
-    }
+    if (!append_sources(c, pg, &out, NULL, 0)) return;
     lp_buf_cstr(&out, "]}");
-    PQclear(r);
-    reader_free(rd);
     api_reply_buf(c, 200, &out);
 }
 
