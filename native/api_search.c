@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "api_internal.h"
+#include <errno.h>
 
 /* ---- code_search over the substrate: what an ingested source's files hold, read off the containment index. Nothing is
  * indexed here and nothing is read from a working tree.
@@ -303,14 +304,15 @@ static lp_idmap *code_scope(PGconn *pg, Reader *rd, const char *name, int *witne
 
 /* a positive count from the environment, dflt when it is not set; a value that is not one is refused (500), never
  * read as the default */
-static int env_count(int c, const char *name, long dflt, long *out) {
+static int env_count(int c, const char *name, int64_t dflt, int64_t *out) {
     *out = dflt;
     if (os_config()->explicit_config) return 1;
     const char *v = getenv(name);
     if (!v || !*v) return 1;
     char *e = NULL;
-    long x = strtol(v, &e, 10);
-    if (e == v || *e || x < 1) {
+    errno = 0;
+    int64_t x = strtoll(v, &e, 10);
+    if (errno == ERANGE || e == v || *e || x < 1) {
         char msg[192];
         snprintf(msg, sizeof msg, "{\"error\":\"%s is not a positive whole number\"}", name);
         api_http(c, 500, msg);
@@ -457,12 +459,11 @@ static size_t lines_to(const char *text, size_t upto) {
 }
 
 void on_code_search(int c, const char *body) {
-    char query[8192] = "", under[4096] = "", source[256] = "";
-    if (!api_jstr(body, "query", query, sizeof query) && !api_jstr(body, "input", query, sizeof query)) {
+    const char *query = api_input_text(body,api_jvalue(body,"query")?"query":"input");
+    if (!query) {
         api_http(c, 400, "{\"error\":\"query\"}");
         return;
     }
-    if (!query[0]) { api_http(c, 400, "{\"error\":\"empty query\"}"); return; }
     int limit = 15;
     if ((api_jvalue(body, "limit") && api_jvalue(body, "top_k")) ||
         (api_jvalue(body, "limit") && !api_jint(body, "limit", &limit)) ||
@@ -477,21 +478,21 @@ void on_code_search(int c, const char *body) {
         return;
     }
     int intersect = !strcmp(match, "all");
-    api_jstr(body, "path", under, sizeof under);
+    const char *under = api_optional_text(c,body,"path");
+    if (!under) return;
     const os_config_t *cfg = os_config();
-    const char *es = cfg->code_source[0] ? cfg->code_source : NULL;
-    if (!api_jstr(body, "source", source, sizeof source) || !source[0])
-        snprintf(source, sizeof source, "%s", es && *es ? es : "Laplace Workspace");
-    char scope_s[8] = "all";
-    if (api_jstr(body, "scope", scope_s, sizeof scope_s) && scope_s[0]) {
-        if (strcmp(scope_s, "all") && strcmp(scope_s, "code") && strcmp(scope_s, "docs") && strcmp(scope_s, "data")) {
-            api_http(c, 400, "{\"error\":\"scope is all, code, docs or data\"}");
-            return;
-        }
-    } else snprintf(scope_s, sizeof scope_s, "all");
-    long cap, most;
-    if (!env_count(c, "LAPLACE_CODE_HUB", (long)(cfg->code_hub > 0 ? cfg->code_hub : 4096), &cap) ||
-        !env_count(c, "LAPLACE_CODE_NODES", (long)(cfg->code_nodes > 0 ? cfg->code_nodes : 400000), &most)) return;
+    const char *source = api_jvalue(body,"source") ? api_input_text(body,"source")
+        : cfg->code_source[0] ? cfg->code_source : "Laplace Workspace";
+    if (!source) { api_reply_error(c,400,"source must be nonempty",NULL); return; }
+    const char *scope_s = api_jvalue(body,"scope") ? api_input_text(body,"scope") : "all";
+    if (!scope_s || (strcmp(scope_s,"all") && strcmp(scope_s,"code") &&
+                     strcmp(scope_s,"docs") && strcmp(scope_s,"data"))) {
+        api_reply_error(c,400,"scope is all, code, docs or data",NULL);
+        return;
+    }
+    int64_t cap, most;
+    if (!env_count(c, "LAPLACE_CODE_HUB", cfg->code_hub, &cap) ||
+        !env_count(c, "LAPLACE_CODE_NODES", cfg->code_nodes, &most)) return;
     PGconn *pg = api_cc_db(c);
     if (!pg) return;
     uint64_t t0 = os_monotonic_ns();
@@ -671,8 +672,8 @@ void on_code_search(int c, const char *body) {
         lp_buf_fmt(&out, ",\"ms\":%.3f}", bridge_ms);
     } else lp_buf_byte(&out, ']');
     lp_buf_free(&binfo);
-    lp_buf_fmt(&out, ",\"match\":\"%s\",\"hub_limit\":%ld,\"node_limit\":%ld,\"incomplete\":%s,\"truncated\":%s,\"witness_id\":",
-               match, cap, most, cut || hubs ? "true" : "false", shown < hits.n ? "true" : "false");
+    lp_buf_fmt(&out, ",\"match\":\"%s\",\"hub_limit\":%lld,\"node_limit\":%lld,\"incomplete\":%s,\"truncated\":%s,\"witness_id\":",
+               match, (long long)cap, (long long)most, cut || hubs ? "true" : "false", shown < hits.n ? "true" : "false");
     if (witnesses == 1) lp_json_id(&out, &SCOPE_TRUNK); else lp_buf_cstr(&out, "null");
     lp_buf_fmt(&out, ",\"candidates\":{\"reached\":%zu,\"kept\":%zu},\"hits\":[", reached, hits.n);
     for (size_t i = 0; i < shown; i++) {

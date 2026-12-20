@@ -8,12 +8,18 @@ binary = str(Path(sys.argv[1]).resolve(strict=True))
 prefix = " ".join(f"qulv{i}" for i in range(70))
 a = "z" * 257
 b = "z" * 256 + "w"
+identifier = "qulv" * 614
 calls = [
     ("rerank", {"query": "otter", "documents": ["qulvz"] * 256 + [prefix + " otter"], "top_n": 1}),
     ("shape", {"input": a, "other": a}),
     ("shape", {"input": a, "other": b}),
     ("chess_game_openings", {"lines": ["0" * 32] * 513}),
     ("forward", {"input": " ".join(f"qulv{i}" for i in range(12))}),
+    ("code_where", {"query": identifier, "limit": 333, "context": 0, "occurrences": 80}),
+    ("code_callers", {"query": identifier, "limit": 700}),
+    ("code_callees", {"query": identifier}),
+    ("file_outline", {"path": identifier + ".c"}),
+    ("op", {"signature": "laplace_text_id(text)", "args": [identifier]}),
 ]
 wire = [{"jsonrpc": "2.0", "method": "initialize", "id": 0,
          "params": {"protocolVersion": "2025-06-18", "capabilities": {},
@@ -30,7 +36,11 @@ for call, message in zip(calls, messages[1:]):
     result = message["result"]
     assert not result["isError"], (call[0], result)
     data.append(json.loads(result["content"][0]["text"]))
-rank, same, different, lines, forward = data
+rank, same, different, lines, forward, where, callers, callees, outline, identity = data
+assert where["query"] == callers["name"] == callees["name"] == identifier
+assert where["id"] == identity["rows"][0]["value"]
+assert not any(item["cut"] for item in (where, callers, callees))
+assert not outline["truncated"]
 assert len(rank["results"]) == 1
 best = rank["results"][0]
 assert best["index"] == 256 and best["shared"] == 1 and best["relevance_score"] == 1, best

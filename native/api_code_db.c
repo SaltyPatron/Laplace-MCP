@@ -474,9 +474,12 @@ static int outline_relations(const char *body, lp_idmap **out) {
     return ok;
 }
 void on_file_outline(int c, const char *body) {
-    char want[2048] = "", fid[64] = "";
-    api_jstr(body, "path", want, sizeof want);
-    api_jstr(body, "file", fid, sizeof fid);
+    const char *want = api_optional_text(c,body,"path");
+    if (!want) return;
+    char fid[33] = "";
+    if (api_jvalue(body,"file") && !api_jstr(body,"file",fid,sizeof fid)) {
+        api_reply_error(c,400,"file must be a 32-digit ID",NULL); return;
+    }
     if (!want[0] && !fid[0]) { api_http(c, 400, "{\"error\":\"path or file\"}"); return; }
     if (want[0] && fid[0]) { api_http(c, 400, "{\"error\":\"supply either path or file, not both\"}"); return; }
     if (fid[0] && !api_valid_id(fid)) { api_http(c, 400, "{\"error\":\"file is a 32-digit ID\"}"); return; }
@@ -495,6 +498,7 @@ void on_file_outline(int c, const char *body) {
     uint64_t t0 = os_monotonic_ns();
     Reader *rd = reader_new(pg);
     lp_vec(lp_id) files = { 0 };
+    bool cut=false;
     if (fid[0]) {
         lp_id f;
         lp_id_unhex(fid, &f);
@@ -504,12 +508,12 @@ void on_file_outline(int c, const char *body) {
     } else {
         const char *base = strrchr(want, '/');
         base = base ? base + 1 : want;
-        lp_ref trunk, parts[256];
-        size_t np = 0;
-        if (!*base || !api_name_entity(base, &trunk, parts, 256, &np)) { lp_idmap_free(relations); reader_free(rd); api_http(c, 400, "{\"error\":\"path\"}"); return; }
+        lp_ref trunk;
+        if (!*base || !api_name_entity(base, &trunk, NULL, 0, NULL)) { lp_idmap_free(relations); reader_free(rd); api_http(c, 400, "{\"error\":\"path\"}"); return; }
         /* up from the file's name through the OS's record of it, to the trunks whose first vertex is that record */
         HeldUp up;
-        held_up(pg, &trunk.id, 1, HELD_NAME, -1, 20000, &up);
+        held_up(pg, &trunk.id, 1, HELD_NAME, -1, INT32_MAX, &up);
+        cut=up.cut;
         for (size_t i = 0; i < up.n; i++) {
             if (!up.node[i].file) continue;
             char *path = api_cw_file_name(rd, &up.node[i].id);
@@ -524,7 +528,7 @@ void on_file_outline(int c, const char *body) {
     lp_buf_cstr(&out, "{\"database\":");
     lp_json_str(&out, PQdb(pg), strlen(PQdb(pg)));
     lp_buf_cstr(&out, ",\"files\":[");
-    for (size_t f = 0; f < files.n && f < 16; f++) {
+    for (size_t f = 0; f < files.n; f++) {
         FoDecl *dl = NULL;
         char *text = NULL;
         lp_buf readings = {0};
@@ -569,7 +573,7 @@ void on_file_outline(int c, const char *body) {
         fo_free(dl, nd);
         free(text);
     }
-    lp_buf_fmt(&out, "],\"truncated\":%s,\"ms\":%.3f}", files.n > 16 ? "true" : "false", (double)(os_monotonic_ns() - t0) / 1e6);
+    lp_buf_fmt(&out, "],\"truncated\":%s,\"ms\":%.3f}", cut ? "true" : "false", (double)(os_monotonic_ns() - t0) / 1e6);
     lp_idmap_free(relations);
     lp_vec_free(&files);
     reader_free(rd);
@@ -592,21 +596,22 @@ void on_recipe_catalog(int c, const char *body) {
 }
 
 void on_code_where(int c, const char *body) {
-    char name[2048] = "", under[512] = "";
-    if ((!api_jstr(body, "query", name, sizeof name) || !name[0]) && (!api_jstr(body, "input", name, sizeof name) || !name[0])) {
-        api_http(c, 400, "{\"error\":\"query\"}"); return;
-    }
-    api_jstr(body, "path", under, sizeof under);
+    const char *name=api_input_text(body,api_jvalue(body,"query")?"query":"input");
+    const char *under=api_optional_text(c,body,"path");
+    if (!under) return;
+    if (!name) { api_reply_error(c,400,"query must be nonempty",NULL); return; }
     int limit=20, context=120, per=3, defs_only=api_jbool(body,"defines",0);
-    api_jint(body,"limit",&limit); api_jint(body,"context",&context); api_jint(body,"occurrences",&per);
-    if (limit<1) limit=1; if(limit>200) limit=200;
-    if (context<20) context=20; if(context>4000) context=4000;
-    if (per<0) per=0; if(per>16) per=16;
-    lp_ref trunk, parts[256]; size_t np=0;
-    if (!api_name_entity(name,&trunk,parts,256,&np)) { api_http(c,500,"{\"error\":\"tier0\"}"); return; }
+    if ((api_jvalue(body,"limit") && (!api_jint(body,"limit",&limit) || limit<1)) ||
+        (api_jvalue(body,"context") && (!api_jint(body,"context",&context) || context<0)) ||
+        (api_jvalue(body,"occurrences") && (!api_jint(body,"occurrences",&per) || per<0))) {
+        api_reply_error(c,400,"limit must be positive, context and occurrences nonnegative",NULL);
+        return;
+    }
+    lp_ref trunk;
+    if (!api_name_entity(name,&trunk,NULL,0,NULL)) { api_http(c,500,"{\"error\":\"tier0\"}"); return; }
     PGconn *pg=api_cc_db(c); if(!pg) return;
     uint64_t t0=os_monotonic_ns(); HeldUp d;
-    held_up(pg,&trunk.id,1,HELD_CONTENT,-1,400000,&d);
+    held_up(pg,&trunk.id,1,HELD_CONTENT,-1,INT32_MAX,&d);
     size_t nfiles=0; for(size_t i=0;i<d.n;i++) nfiles+=d.node[i].file;
     double walk_ms=(double)(os_monotonic_ns()-t0)/1e6;
     Reader *rd=reader_new(pg);
@@ -631,7 +636,7 @@ void on_code_where(int c, const char *body) {
     lp_buf_cstr(&out,"{\"query\":"); lp_json_str(&out,name,strlen(name));
     lp_buf_fmt(&out,",\"id\":\"%s\",\"database\":",idh); lp_json_str(&out,PQdb(pg),strlen(PQdb(pg)));
     lp_buf_fmt(&out,",\"levels\":%d,\"nodes\":%zu,\"files\":%zu,\"cut\":%s,\"hits\":[",
-               d.levels,d.n,nf,d.cut?"true":"false");
+               d.levels,d.n,nf,(d.cut || nf>(size_t)limit)?"true":"false");
     size_t shown=0;
     for(size_t f=0;f<nf&&shown<(size_t)limit;f++){
         Found *file=&found[f]; char fh[33]; api_hex_id(&d.node[file->rank.file].id,fh);
@@ -659,7 +664,7 @@ void on_code_where(int c, const char *body) {
             while(bytes&&((uint8_t)file->text[start+bytes]&0xc0)==0x80)bytes--;
             lp_json_str(&out,file->text+start,bytes);
             lp_buf_cstr(&out,",\"enclosing\":");
-            size_t head=strcspn(file->text+start,"\r\n");if(head>end-start)head=end-start;if(head>240)head=240;
+            size_t head=strcspn(file->text+start,"\r\n");if(head>end-start)head=end-start;
             while(head&&((uint8_t)file->text[start+head]&0xc0)==0x80)head--;
             lp_json_str(&out,file->text+start,head);
             lp_buf_byte(&out,'}');emitted++;at+=strlen(name);

@@ -225,6 +225,19 @@ const char *api_input_text(const char *body, const char *key) {
     return s && n && !memchr(s, 0, n) ? s : NULL;
 }
 
+/* Borrow until the request ends. Losing a long path filter would broaden a
+ * scoped code query to every file, so distinguish omission from invalid input. */
+const char *api_optional_text(int c, const char *body, const char *field) {
+    const lp_json *doc=api_jdoc(body);
+    uint32_t key=lp_json_get(doc,LP_JSON_ROOT,field);
+    if (key==LP_JSON_NONE) return "";
+    size_t n=0;
+    const char *path=lp_json_string(doc,key,&n);
+    if (path && !memchr(path,0,n)) return path;
+    api_reply_error(c,400,"expected a string without embedded NUL",field);
+    return NULL;
+}
+
 size_t api_parse_str_array(const char *body, const char *key, const char ***items) {
     const lp_json *j = api_jdoc(body);
     uint32_t list = lp_json_get(j, LP_JSON_ROOT, key);

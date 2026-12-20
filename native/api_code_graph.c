@@ -16,36 +16,35 @@ PGconn *api_cc_db(int c) {
     if (!pg) api_reply_error(c, 503, "database", api_db_error());
     return pg;
 }
-typedef struct { int n; long l[16]; } CcLines;
-static void cc_line(CcLines *cl, long line) {
-    for (int z = 0; z < cl->n; z++) if (cl->l[z] == line) return;
-    if (cl->n < 16) cl->l[cl->n++] = line;
+/* cc_word advances in source order, so equal lines are adjacent. */
+typedef lp_vec(size_t) CcLines;
+static void cc_line(CcLines *cl, size_t line) {
+    if (!cl->n || cl->v[cl->n-1] != line) lp_push(cl, line);
 }
 static void cc_lines_json(lp_buf *out, const CcLines *cl) {
     lp_buf_cstr(out, "\"at\":[");
-    for (int z = 0; z < cl->n; z++) lp_buf_fmt(out, "%s%ld", z ? "," : "", cl->l[z]);
+    for (size_t z = 0; z < cl->n; z++) lp_buf_fmt(out, "%s%zu", z ? "," : "", cl->v[z]);
     lp_buf_byte(out, ']');
 }
 
 /* code_callers: the declarations whose code uses the name, each with the lines it does at; a use outside every
  * declaration is its file's top level. A declaration's own name (its head) is not a use of it. */
 void on_code_callers(int c, const char *body) {
-    char name[2048] = "", under[512] = "";
-    api_jstr(body, "query", name, sizeof name);         /* "query", as code_where's: an MCP call's body names its tool "name" */
-    if (!name[0]) { api_http(c, 400, "{\"error\":\"query\"}"); return; }
-    api_jstr(body, "path", under, sizeof under);
+    const char *name = api_input_text(body, "query");
+    const char *under = api_optional_text(c,body,"path");
+    if (!under) return;
+    if (!name) { api_reply_error(c, 400, "query must be nonempty", NULL); return; }
     int limit = 50;
-    api_jint(body, "limit", &limit);
-    if (limit < 1) limit = 1;
-    if (limit > 500) limit = 500;
-    lp_ref trunk, parts[256];
-    size_t np = 0;
-    if (!api_name_entity(name, &trunk, parts, 256, &np)) { api_http(c, 500, "{\"error\":\"tier0\"}"); return; }
+    if (api_jvalue(body,"limit") && (!api_jint(body,"limit",&limit) || limit<1)) {
+        api_reply_error(c,400,"limit must be a positive integer",NULL); return;
+    }
+    lp_ref trunk;
+    if (!api_name_entity(name, &trunk, NULL, 0, NULL)) { api_http(c, 500, "{\"error\":\"tier0\"}"); return; }
     PGconn *pg = api_cc_db(c);
     if (!pg) return;
     uint64_t t0 = os_monotonic_ns();
     HeldUp d;
-    held_up(pg, &trunk.id, 1, HELD_CONTENT, -1, 400000, &d);
+    held_up(pg, &trunk.id, 1, HELD_CONTENT, -1, INT32_MAX, &d);
     int cut = d.cut;
     Reader *rd = reader_new(pg);
     lp_buf out = { 0 }, top = { 0 };
@@ -56,7 +55,7 @@ void on_code_callers(int c, const char *body) {
     lp_json_str(&out, PQdb(pg), strlen(PQdb(pg)));
     lp_buf_cstr(&out, ",\"callers\":[");
     int shown = 0, ntop = 0;
-    for (size_t i = 0; i < d.n && shown < limit; i++) {
+    for (size_t i = 0; i < d.n; i++) {
         if (!d.node[i].file) continue;
         char *path = api_cw_file_name(rd, &d.node[i].id);
         if (under[0] && !strstr(path, under)) { free(path); continue; }
@@ -70,14 +69,15 @@ void on_code_callers(int c, const char *body) {
             size_t position = (size_t)(nm - text);
             long q = fo_holder(dl, nd, position);
             if (q < 0 || dl[q].name_at != position)
-                cc_line(q >= 0 ? &by[q] : &alone, (long)cw_lines(text, position));
+                cc_line(q >= 0 ? &by[q] : &alone, cw_lines(text, position));
             nm += strlen(name);
         }
         char fh[33];
         api_hex_id(&d.node[i].id, fh);
         int any = 0;
-        for (size_t q = 0; q < nd && shown < limit; q++) {
+        for (size_t q = 0; q < nd; q++) {
             if (!by[q].n) continue;
+            if (shown == limit) { cut=1; any=1; break; }
             lp_buf_fmt(&out, "%s{\"name\":", shown ? "," : "");
             lp_json_str(&out, dl[q].name, strlen(dl[q].name));
             lp_buf_cstr(&out, ",\"kind\":");
@@ -99,6 +99,8 @@ void on_code_callers(int c, const char *body) {
             ntop++;
         }
         if (any || alone.n) files++;
+        for (size_t q=0; q<nd; q++) lp_vec_free(&by[q]);
+        lp_vec_free(&alone);
         free(by);
         fo_free(dl, nd);
         free(text);
@@ -116,37 +118,34 @@ void on_code_callers(int c, const char *body) {
 /* code_callees: what a declaration calls. Its code is its node (the outermost node starting on the line of a
  * declaration of the name in a file's outline that holds the name there). A callee is a name in that code followed by
  * "(" that a code recipe declared in a file the database holds: a typed declaration claim said by that file's record of
- * claims, or as its one record; each with its kind and up to 4 of those files. A name called that nothing declares
+ * claims, or as its one record; each with its kind and every distinct declaring file. A name called that nothing declares
  * (a library's, a language's) is listed apart, in outside. */
-typedef struct { char *name, *kind; lp_id file[4]; int nfile, total; } CeCand;
+typedef struct { char *name, *kind; lp_idmap *files; } CeCand;
 static void ce_file(CeCand *x, const char *kind, const lp_id *file) {
     if (!x->kind) x->kind = strdup(kind);
-    for (int k = 0; k < x->nfile; k++) if (!memcmp(x->file[k].b, file->b, 16)) return;
-    x->total++;
-    if (x->nfile < 4) x->file[x->nfile++] = *file;
+    if (!x->files) x->files = lp_idmap_new();
+    lp_idmap_put(x->files,file,NULL);
 }
 void on_code_callees(int c, const char *body) {
-    char name[2048] = "", under[512] = "";
-    api_jstr(body, "query", name, sizeof name);         /* "query", as code_where's: an MCP call's body names its tool "name" */
-    if (!name[0]) { api_http(c, 400, "{\"error\":\"query\"}"); return; }
-    api_jstr(body, "path", under, sizeof under);
-    lp_ref trunk, parts[256];
-    size_t np = 0;
-    if (!api_name_entity(name, &trunk, parts, 256, &np)) { api_http(c, 500, "{\"error\":\"tier0\"}"); return; }
+    const char *name = api_input_text(body, "query");
+    const char *under = api_optional_text(c,body,"path");
+    if (!under) return;
+    if (!name) { api_reply_error(c, 400, "query must be nonempty", NULL); return; }
+    lp_ref trunk;
+    if (!api_name_entity(name, &trunk, NULL, 0, NULL)) { api_http(c, 500, "{\"error\":\"tier0\"}"); return; }
     PGconn *pg = api_cc_db(c);
     if (!pg) return;
     uint64_t t0 = os_monotonic_ns();
     HeldUp d;
-    held_up(pg, &trunk.id, 1, HELD_CONTENT, -1, 400000, &d);
+    held_up(pg, &trunk.id, 1, HELD_CONTENT, -1, INT32_MAX, &d);
     int cut = d.cut;
     Reader *rd = reader_new(pg);
     /* the definitions: each its file, its outline entry and its code; the names each calls, by candidate index */
     typedef struct { size_t node; char *path, *kind; size_t line; long line1; lp_vec(size_t) calls; } CeDef;
-    CeDef defs[16];
-    size_t ndef = 0;
+    lp_vec(CeDef) defs = {0};
     lp_idmap *cand = lp_idmap_new();
     lp_vec(CeCand) cs = { 0 };
-    for (size_t i = 0; i < d.n && ndef < 16; i++) {
+    for (size_t i = 0; i < d.n; i++) {
         if (!d.node[i].file) continue;
         char *path = api_cw_file_name(rd, &d.node[i].id);
         if (under[0] && !strstr(path, under)) { free(path); continue; }
@@ -155,10 +154,10 @@ void on_code_callees(int c, const char *body) {
         size_t tl = 0, nd = fo_outline(pg, rd, &d.node[i].id, &dl, &text, &tl);
         if (!text) { free(path); cut = 1; continue; }
         whole = text; text = NULL;
-        for (size_t q = 0; q < nd && ndef < 16; q++) {
+        for (size_t q = 0; q < nd; q++) {
             if (strcmp(dl[q].name, name) || dl[q].start == SIZE_MAX) continue;
             const char *s = whole + dl[q].start, *e = s + dl[q].length;
-            CeDef *df = &defs[ndef++];
+            CeDef *df = lp_vec_add(&defs);
             memset(df, 0, sizeof *df);
             df->node = i;
             df->path = strdup(path);
@@ -174,19 +173,21 @@ void on_code_callees(int c, const char *body) {
                 if (a >= e || *a != '(') { p--; continue; }
                 size_t wl = (size_t)(p - w);
                 p--;
-                if (wl >= 256 || (wl == strlen(name) && !memcmp(w, name, wl))) continue;
-                char tok[256];
-                memcpy(tok, w, wl);
-                tok[wl] = 0;
-                lp_ref tr, tp[256];
-                size_t tnp = 0;
-                if (!api_name_entity(tok, &tr, tp, 256, &tnp)) continue;
+                if (wl == strlen(name) && !memcmp(w, name, wl)) continue;
+                lp_id id;
+                if (!lp_text_id(TX, w, wl, &id)) { cut=1; continue; }
                 bool fresh;
-                size_t ci = lp_idmap_put(cand, &tr.id, &fresh);
-                if (fresh) { CeCand x = { 0 }; x.name = strdup(tok); lp_push(&cs, x); }
+                size_t ci = lp_idmap_put(cand, &id, &fresh);
+                if (fresh) {
+                    CeCand x = {0};
+                    x.name = lp_alloc(wl+1);
+                    memcpy(x.name,w,wl);
+                    x.name[wl]=0;
+                    lp_push(&cs,x);
+                }
                 int have = 0;
                 for (size_t z = 0; z < df->calls.n; z++) if (df->calls.v[z] == ci) have = 1;
-                if (!have && df->calls.n < 256) lp_push(&df->calls, ci);
+                if (!have) lp_push(&df->calls, ci);
             }
         }
         fo_free(dl, nd);
@@ -218,10 +219,13 @@ void on_code_callees(int c, const char *body) {
         holds_free(h, nh);
         lp_vec_free(&vx);
         reader_prefetch(rd, decls.v, decls.n, 128);
-        for (size_t at = 0; at < claims.n; at += 64) {
-            size_t count = claims.n - at < 64 ? claims.n - at : 64;
+        /* SQL keys_mask assigns one bit per input position. Consume all
+         * windows, accumulating files in the same per-name set. */
+        const size_t bits = sizeof(uint64_t) * CHAR_BIT;
+        for (size_t at = 0; at < claims.n; at += bits) {
+            size_t count = claims.n - at < bits ? claims.n - at : bits;
             HeldUp up;
-            held_up(pg, claims.v + at, (int)count, HELD_CONTENT, -1, 400000, &up);
+            held_up(pg, claims.v + at, (int)count, HELD_CONTENT, -1, INT32_MAX, &up);
             cut |= up.cut;
             for (size_t i = 0; i < up.n; i++) {
                 if (!up.node[i].file) continue;
@@ -245,8 +249,8 @@ void on_code_callees(int c, const char *body) {
     lp_buf_cstr(&out, ",\"database\":");
     lp_json_str(&out, PQdb(pg), strlen(PQdb(pg)));
     lp_buf_cstr(&out, ",\"definitions\":[");
-    for (size_t f = 0; f < ndef; f++) {
-        CeDef *df = &defs[f];
+    for (size_t f = 0; f < defs.n; f++) {
+        CeDef *df = &defs.v[f];
         char fh[33];
         api_hex_id(&d.node[df->node].id, fh);
         lp_buf_fmt(&out, "%s{\"path\":", f ? "," : "");
@@ -257,15 +261,15 @@ void on_code_callees(int c, const char *body) {
         int n = 0;
         for (size_t z = 0; z < df->calls.n; z++) {
             CeCand *x = &cs.v[df->calls.v[z]];
-            if (!x->nfile) continue;
+            if (!lp_idmap_count(x->files)) continue;
             lp_buf_fmt(&out, "%s{\"name\":", n++ ? "," : "");
             lp_json_str(&out, x->name, strlen(x->name));
             lp_buf_cstr(&out, ",\"kind\":");
             lp_json_str(&out, x->kind ? x->kind : "", strlen(x->kind ? x->kind : ""));
-            lp_buf_fmt(&out, ",\"declared_in\":%d,\"files\":[", x->total);
-            for (int k = 0; k < x->nfile; k++) {
-                char *pth = api_cw_file_name(rd, &x->file[k]), xh[33];
-                api_hex_id(&x->file[k], xh);
+            lp_buf_fmt(&out, ",\"declared_in\":%zu,\"files\":[", lp_idmap_count(x->files));
+            for (size_t k = 0; k < lp_idmap_count(x->files); k++) {
+                char *pth = api_cw_file_name(rd, lp_idmap_key(x->files,k)), xh[33];
+                api_hex_id(lp_idmap_key(x->files,k), xh);
                 lp_buf_fmt(&out, "%s{\"path\":", k ? "," : "");
                 lp_json_str(&out, pth, strlen(pth));
                 lp_buf_fmt(&out, ",\"file\":\"%s\"}", xh);
@@ -277,7 +281,7 @@ void on_code_callees(int c, const char *body) {
         n = 0;
         for (size_t z = 0; z < df->calls.n; z++) {
             CeCand *x = &cs.v[df->calls.v[z]];
-            if (x->nfile) continue;
+            if (lp_idmap_count(x->files)) continue;
             if (n++) lp_buf_byte(&out, ',');
             lp_json_str(&out, x->name, strlen(x->name));
         }
@@ -287,7 +291,8 @@ void on_code_callees(int c, const char *body) {
         lp_vec_free(&df->calls);
     }
     lp_buf_fmt(&out, "],\"cut\":%s,\"ms\":%.3f}", cut ? "true" : "false", (double)(os_monotonic_ns() - t0) / 1e6);
-    for (size_t z = 0; z < cs.n; z++) { free(cs.v[z].name); free(cs.v[z].kind); }
+    lp_vec_free(&defs);
+    for (size_t z = 0; z < cs.n; z++) { lp_idmap_free(cs.v[z].files); lp_free(cs.v[z].name); free(cs.v[z].kind); }
     lp_vec_free(&cs);
     lp_idmap_free(cand);
     reader_free(rd);

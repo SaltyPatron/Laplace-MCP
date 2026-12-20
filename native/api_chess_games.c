@@ -12,12 +12,9 @@
 #include "chess_rules.h"
 #include "chess_search.h"
 
-#define SEARCH_CAP 20000
+/* Batch size affects transfer only. Every record is consumed, including
+ * the final incomplete batch. */
 #define RECORD_BATCH 16384
-#define WITNESS_SAMPLE 8
-#define PAGE_MAX 200
-#define PLIES_MAX 2048
-#define WALK_DEPTH 12
 
 typedef struct {
     lp_id fide_node, name, elo;
@@ -90,7 +87,16 @@ static const char *fide_flag_str(const lp_id *id){
     return NULL;
 }
 static void unavailable(int c){ api_http(c, 503, "{\"error\":\"database\"}"); }
-static int clamp_int(int v, int lo, int hi){ return v < lo ? lo : v > hi ? hi : v; }
+static int chess_page(int c,const char *body,int *limit,int *offset,int *opponents){
+    if ((api_jvalue(body,"limit") && (!api_jint(body,"limit",limit) || *limit<1)) ||
+        (api_jvalue(body,"offset") && (!api_jint(body,"offset",offset) || *offset<0)) ||
+        (opponents && api_jvalue(body,"opponents") &&
+          (!api_jint(body,"opponents",opponents) || *opponents<0))) {
+        api_reply_error(c,400,"limit must be positive, offset and opponents nonnegative",NULL);
+        return 0;
+    }
+    return 1;
+}
 static int is_cp(const lp_id *id){ return lp_tier0_codepoint(T0, id) >= 0; }
 static int cp_is(const lp_id *id, uint32_t c){ return lp_tier0_codepoint(T0, id) == (int64_t)c; }
 
@@ -535,7 +541,7 @@ static void game_replay(PGconn *pg, const Load *L, const Paths *lines, const Gam
     fen_full(&b, half, full, r->start);
     size_t moves = lv ? lv->n - 1 : 0;
     r->p = calloc(moves ? moves : 1, sizeof(Ply));
-    for (size_t i = 0; i < moves && i < PLIES_MAX; i++) {
+    for (size_t i = 0; i < moves; i++) {
         const lp_id *next = &lv->id[i + 1];
         Mv all[LP_CHESS_MOVES]; int na = 0;
         int k = lp_chess_find_transition(&b, next, all, &na);
@@ -771,7 +777,7 @@ static void walk_trunks_stream(PGconn *pg, const lp_id *trunks, size_t ntrunks, 
         bool fresh; lp_idmap_put(seen, &trunks[i], &fresh);
         if (fresh) lp_push(&level, trunks[i]);
     }
-    for (int depth = 0; depth < WALK_DEPTH && level.n; depth++) {
+    while (level.n) {
         Ids next = { 0 };
         for (size_t off = 0; off < level.n; off += RECORD_BATCH) {
             size_t chunk = level.n - off < RECORD_BATCH ? level.n - off : RECORD_BATCH;
@@ -779,7 +785,7 @@ static void walk_trunks_stream(PGconn *pg, const lp_id *trunks, size_t ntrunks, 
             for (size_t i = 0; i < chunk; i++) {
                 const Verts *v = path_at(&lp, &level.v[off + i]); if (!v) continue;
                 for (size_t k = 0; k < v->n; k++) {
-                    if (v->said[k] != LP_SAID_RECORD && v->said[k] != LP_SAID_HOLDS && !(v->said[k] == 0 && depth < 3)) continue;
+                    if (v->said[k] != LP_SAID_RECORD && v->said[k] != LP_SAID_HOLDS && v->said[k] != 0) continue;
                     bool fresh; lp_idmap_put(seen, &v->id[k], &fresh); if (!fresh) continue;
                     if (v->said[k] == LP_SAID_RECORD) {
                         lp_push(&held_batch, v->id[k]);
@@ -964,11 +970,11 @@ static void resolve_fide_links(PGconn *pg, Reader *rd, const lp_id *names, size_
         lp_push(&online_names, names[i]);
         lp_push(&online_src, (int)i);
         if (rd) {
-            char *tx = reader_text(rd, &names[i], 128);
+            char *tx = reader_text(rd, &names[i], 0);
             if (tx) {
                 size_t tl = strlen(tx);
-                if (tl > 0 && tl <= 128) {
-                    char low[129];
+                if (tl > 0) {
+                    char *low=lp_alloc(tl+1);
                     lp_id low_id;
                     if (ascii_lower_copy(tx, tl, low) &&
                         lp_text_id(TX, low, tl, &low_id) &&
@@ -976,6 +982,7 @@ static void resolve_fide_links(PGconn *pg, Reader *rd, const lp_id *names, size_
                         lp_push(&online_names, low_id);
                         lp_push(&online_src, (int)i);
                     }
+                    lp_free(low);
                 }
                 free(tx);
             }
@@ -1273,10 +1280,10 @@ static void emit_fide_profile_json(lp_buf *o, const FideProfile *fide){
  * {search, offset, total, players: [{name, games, games_complete, fide_id, title}]}
  * Delegates directly to zero-SPI public.laplace_chess_players inside PostgreSQL shared buffers. */
 void on_chess_players(int c, const char *body){
-    char search[256] = ""; int limit = 25, offset = 0;
-    api_jint(body, "limit", &limit); api_jint(body, "offset", &offset);
-    limit = clamp_int(limit, 1, PAGE_MAX); offset = clamp_int(offset, 0, 1 << 30);
-    (void)api_jstr(body, "search", search, sizeof search);
+    int limit=25,offset=0;
+    if (!chess_page(c,body,&limit,&offset,NULL)) return;
+    const char *search=api_optional_text(c,body,"search");
+    if (!search) return;
     if (*search) {
         lp_id sid;
         if (!lp_text_id(TX, search, strlen(search), &sid)) { api_http(c, 400, "{\"error\":\"search: no text\"}"); return; }
@@ -1315,10 +1322,10 @@ static void append_json_field(lp_buf *o, const lp_json *j, uint32_t obj, const c
 
 /* POST /v1/chess_player {name, limit, offset, opponents} */
 void on_chess_player(int c, const char *body){
-    char name[512]; int limit = 25, offset = 0, opponents = 25;
-    api_jint(body, "limit", &limit); api_jint(body, "offset", &offset); api_jint(body, "opponents", &opponents);
-    limit = clamp_int(limit, 1, PAGE_MAX); offset = clamp_int(offset, 0, 1 << 30); opponents = clamp_int(opponents, 0, PAGE_MAX);
-    if (!api_jstr(body, "name", name, sizeof name) || !*name) { api_http(c, 400, "{\"error\":\"name: as a White or Black tag writes it\"}"); return; }
+    int limit=25,offset=0,opponents=25;
+    if (!chess_page(c,body,&limit,&offset,&opponents)) return;
+    const char *name=api_input_text(body,"name");
+    if (!name) { api_http(c, 400, "{\"error\":\"name: as a White or Black tag writes it\"}"); return; }
     if (!fide_ready()) { api_http(c, 500, "{\"error\":\"tier0\"}"); return; }
     lp_id value; if (!lp_text_id(TX, name, strlen(name), &value)) { api_http(c, 400, "{\"error\":\"name: no text\"}"); return; }
     PGconn *pg = api_db(); if (!pg) { unavailable(c); return; }
@@ -1593,10 +1600,10 @@ void on_chess_player(int c, const char *body){
 
 /* POST /v1/chess_games {witness, limit, offset} */
 void on_chess_games(int c, const char *body){
-    char witness[256]; int limit = 25, offset = 0;
-    api_jint(body, "limit", &limit); api_jint(body, "offset", &offset);
-    limit = clamp_int(limit, 1, PAGE_MAX); offset = clamp_int(offset, 0, 1 << 30);
-    if (!api_jstr(body, "witness", witness, sizeof witness) || !*witness) { api_http(c, 400, "{\"error\":\"witness: a source's witness, as its recipe names it\"}"); return; }
+    int limit=25,offset=0;
+    if (!chess_page(c,body,&limit,&offset,NULL)) return;
+    const char *witness=api_input_text(body,"witness");
+    if (!witness) { api_http(c, 400, "{\"error\":\"witness: a source's witness, as its recipe names it\"}"); return; }
     if (!fide_ready()) { api_http(c, 500, "{\"error\":\"tier0\"}"); return; }
     PGconn *pg = api_db(); if (!pg) { unavailable(c); return; }
 
@@ -1607,7 +1614,7 @@ void on_chess_games(int c, const char *body){
     { Reader *names = reader_new(pg);
       for (int r = 0; r < PQntuples(q); r++) {
           lp_id first[2]; const lp_id *w = col_id(q, r, 0);
-          char *nm = reader_parts(names, w, first, 2) ? reader_text(names, &first[0], 256) : NULL;
+          char *nm = reader_parts(names, w, first, 2) ? reader_text(names, &first[0], 0) : NULL;
           if (nm && !strcmp(nm, witness)) lp_push(&trunks, *w);
           free(nm);
       }
@@ -1637,7 +1644,7 @@ static void emit_tag_kv(lp_buf *o, int *first, const char *name, const char *val
 }
 static void emit_tag_id(lp_buf *o, Reader *rd, int *first, const char *name, const lp_id *id, int has){
     if (!has) return;
-    char *t = reader_text(rd, id, 4096);
+    char *t = reader_text(rd, id, 0);
     if (t) emit_tag_kv(o, first, name, t);
     free(t);
 }

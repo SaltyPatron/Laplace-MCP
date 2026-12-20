@@ -45,6 +45,7 @@ int api_jbool(const char *body, const char *key, int dflt);
 int api_jint(const char *body, const char *key, int *out);
 size_t api_parse_str_array(const char *body, const char *key, const char ***items);
 const char *api_input_text(const char *body, const char *key);
+const char *api_optional_text(int c, const char *body, const char *field);
 char **api_cw_file_names(Reader *rd, const lp_id *files, size_t count);
 char *api_cw_file_name(Reader *rd, const lp_id *file);
 

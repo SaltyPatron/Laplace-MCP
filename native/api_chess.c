@@ -4,28 +4,26 @@
  * engine's own pgn grammar and replayed); nothing here knows a chess rule. An opening book row names the position its
  * line ends in ([P, "opening name", name] and [P, "Encyclopaedia of Chess Openings code", eco], recipes/openings), and
  * its record holds the line [P0, M0, ..., Pn], its route. The read is one containment walk, batched per request:
- *   1. the recorded lines that hold the positions asked about (laplace_holders, each key, occurrences, capped);
+ *   1. the recorded lines that hold the positions asked about (laplace_holders, each key, occurrences);
  *   2. the positions at or before each one along those lines, with the positions asked about themselves;
  *   3. the claims that hold those positions (laplace_holders, claims, with their standings), kept where the position
  *      is the claim's subject and its predicate the opening name or the ECO code;
  *   4. each named position's own opening line, the shortest recorded line that ends in it (laplace_holders again);
  *   5. the names and codes as text (the reader's batched prefetch).
  * An opening named at or before a position along any recorded line through it is an opening of that position. Its
- * line is its own line and plies that line's moves. A position held by more recorded lines than LINES_CAP (the start
- * position, once games are recorded) is a hub: its own names are read, the routes through it are not. */
+ * line is its own line and plies that line's moves. Only a checked recorded trajectory can establish book membership. */
 #include "api_internal.h"
 #include "chess_rules.h"
 #include "chess_search.h"
 #include "chess_tablebase.h"
 
-#define LINES_CAP 20000
 
 typedef struct { lp_id position, line, name, eco; int plies, has_line, has_name, has_eco, stood; lp_rating r; } Named;
 typedef struct { int key; lp_id position; int plies; } Route;            /* a position at or before key's along a line */
 typedef struct {
     Named *named; size_t nnamed; lp_idmap *at;    /* every named position the read reached; position -> its index */
     Route *routes; size_t nroutes, croutes;
-    uint8_t *in_book;                             /* per key: held by a recorded line (not the one excluded), or a hub */
+    uint8_t *in_book;                             /* per key: held by a recorded line (excluding the requested line) */
     long self_claims;                             /* exact-position opening name/ECO claims on keys[0] */
     Reader *rd;
 } Book;
@@ -92,9 +90,8 @@ static int book_read(PGconn *pg, const lp_id *keys, int nkeys, int routes, const
     b->in_book = calloc((size_t)(nkeys ? nkeys : 1), 1); b->at = lp_idmap_sized(sizeof(int)); b->rd = reader_new(pg);
     for (int i = 0; i < nkeys; i++) route_add(b, i, &keys[i], -1);                          /* each position names itself */
     if (routes && nkeys) {                                                                  /* 1, 2: the lines through each */
-        int *hub = calloc((size_t)nkeys * 2, sizeof(int)), nh = 0;
-        Hold *h = holds_capped(pg, keys, nkeys, LINES_CAP, 0, 3, hub, &nh);
-        for (int i = 0; i < nkeys; i++) if (hub[2 * i + 1]) b->in_book[i] = 1;
+        int nh = 0;
+        Hold *h = holds_capped(pg, keys, nkeys, -1, 0, 3, NULL, &nh);
         for (int k = 0; k < nh; k++) {
             int key = h[k].src;
             if (key < 0 || key >= nkeys || (exclude && lp_id_eq(&h[k].entity, exclude))) continue;
@@ -109,7 +106,7 @@ static int book_read(PGconn *pg, const lp_id *keys, int nkeys, int routes, const
             }
             free(ids);
         }
-        holds_free(h, nh); free(hub);
+        holds_free(h, nh);
     }
     /* 3: the claims of every position reached, each position once */
     lp_idmap *seen = lp_idmap_new(); lp_vec(lp_id) wanted = { 0 };
@@ -146,8 +143,8 @@ static int book_read(PGconn *pg, const lp_id *keys, int nkeys, int routes, const
      * ids[0] == start_pos excludes midgame [P_{k-1}, P_k] transitions. */
     if (b->nnamed) {
         lp_id *positions = malloc(sizeof(lp_id) * b->nnamed); for (size_t i = 0; i < b->nnamed; i++) positions[i] = b->named[i].position;
-        int nh = 0, *hub = calloc(b->nnamed * 2, sizeof(int));
-        Hold *h = holds_endpoint(pg, positions, (int)b->nnamed, LINES_CAP, 0, 3, 2, hub, &nh);
+        int nh = 0;
+        Hold *h = holds_endpoint(pg, positions, (int)b->nnamed, -1, 0, 3, 2, NULL, &nh);
         for (int k = 0; k < nh; k++) {
             if (h[k].src < 0 || (size_t)h[k].src >= b->nnamed) continue;
             Named *n = &b->named[h[k].src];
@@ -158,7 +155,7 @@ static int book_read(PGconn *pg, const lp_id *keys, int nkeys, int routes, const
             }
             free(ids);
         }
-        holds_free(h, nh); free(hub); free(positions);
+        holds_free(h, nh); free(positions);
     }
     if (lp_idmap_count(texts)) reader_prefetch(b->rd, lp_idmap_keys(texts), lp_idmap_count(texts), 240);         /* 5 */
     lp_idmap_free(texts);
@@ -414,7 +411,6 @@ void on_chess_game_openings(int c, const char *body){
  * $LAPLACE_DATA/Games/Chess/syzygy, mapped as probes need them (a bounded cache). What the database holds of the
  * position is read beside it, in one containment probe: the claims that hold the position and the line's positions,
  * and of those the moves' and the line's transitions with their standings (recorded: null where none is recorded). */
-#define TB_HUB 4096                         /* a position held by more claims is read as a hub: its transitions' standings are not */
 #define TB_LINE 1024
 static const char *const TB_WDL[5] = { "loss", "blessed loss", "draw", "cursed win", "win" };
 static const char *tb_wdl_name(int wdl){
@@ -431,7 +427,7 @@ static void emit_recorded(lp_buf *o, lp_idmap *stood, const Hold *h, const lp_id
  * value, zeroing, mate, recorded}], line: {id, result, plies: [{san, uci, position, claim, recorded}]} | null, claims,
  * database}. wdl and dtz are the side to move's (a move's: the mover's, of the position it makes; value the mover's
  * distance to zeroing through it); null where the tables do not cover the position (more pieces than they hold,
- * castling rights). claims: how many recorded claims hold the position (-1 its holders are more than a hub's). */
+ * castling rights). claims: how many recorded claims hold the position. */
 void on_chess_tablebase(int c, const char *body){
     char fen[256]; if (!api_jstr(body, "fen", fen, sizeof fen)) { api_reply_error(c, 400, "fen: no position", NULL); return; }
     LpTablebase *tb = lp_tablebase_shared();
@@ -439,13 +435,12 @@ void on_chess_tablebase(int c, const char *body){
     if (covered < 0) { free(p); api_reply_error(c, 400, "fen: no position", NULL); return; }
     LpTbPly *ply = malloc(sizeof(LpTbPly) * TB_LINE); lp_id line_id; char result[8] = ""; int plies = covered ? lp_tablebase_line_fen(tb, fen, strlen(fen), ply, TB_LINE, &line_id, result) : -1;
     /* what the database holds: the claims holding the position and the line's positions before each ply */
-    PGconn *pg = api_db(); int nkeys = 1 + (plies > 0 ? plies : 0), nh = 0, *hub = calloc((size_t)nkeys * 2, sizeof(int)); Hold *h = NULL; lp_idmap *stood = NULL; long claims = 0;
+    PGconn *pg = api_db(); int nkeys = 1 + (plies > 0 ? plies : 0), nh = 0; Hold *h = NULL; lp_idmap *stood = NULL; long claims = 0;
     if (pg) {
         lp_id *keys = malloc(sizeof(lp_id) * (size_t)nkeys); keys[0] = p->position;
         for (int i = 1; i < nkeys; i++) keys[i] = ply[i - 1].position;                      /* the position after ply i - 1: the one ply i is made from */
-        h = holds_capped(pg, keys, nkeys, TB_HUB, 1, 1, hub, &nh); stood = lp_idmap_sized(sizeof(int));
+        h = holds_capped(pg, keys, nkeys, -1, 1, 1, NULL, &nh); stood = lp_idmap_sized(sizeof(int));
         for (int k = 0; k < nh; k++) { if (!h[k].claim) continue; if (h[k].src == 0) claims++; *(int *)lp_idmap_get(stood, &h[k].entity, NULL) = k; }
-        if (hub[0]) claims = -1;
         free(keys); }
     char hex[33]; lp_buf o = { 0 }; api_hex_id(&p->position, hex);
     lp_buf_fmt(&o, "{\"position\":\"%s\",\"tables\":%s,\"covered\":%s,", hex, tb ? "true" : "false", covered ? "true" : "false");
@@ -464,7 +459,7 @@ void on_chess_tablebase(int c, const char *body){
         lp_buf_cstr(&o, "]}"); }
     else lp_buf_cstr(&o, "null");
     if (pg) lp_buf_fmt(&o, ",\"claims\":%ld,\"database\":true}", claims); else lp_buf_cstr(&o, ",\"claims\":null,\"database\":false}");
-    if (h) holds_free(h, nh); if (stood) lp_idmap_free(stood); free(hub); free(ply); free(p);
+    if (h) holds_free(h, nh); if (stood) lp_idmap_free(stood); free(ply); free(p);
     api_reply_buf(c, 200, &o);
 }
 
