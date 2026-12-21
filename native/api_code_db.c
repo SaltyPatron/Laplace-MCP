@@ -38,12 +38,13 @@ size_t cw_lines(const char *text, size_t upto) {
     return l;
 }
 
-typedef struct { size_t file; int defines, occ; char *path; } CwFile;
+typedef struct { lp_id file; int defines; size_t occ; char *path; } CwFile;
 static int cw_file_cmp(const void *a, const void *b) {
     const CwFile *x = a, *y = b;
     if (x->defines != y->defines) return y->defines - x->defines;
-    if (x->occ != y->occ) return y->occ - x->occ;
-    return strcmp(x->path, y->path);
+    if (x->occ != y->occ) return x->occ > y->occ ? -1 : 1;
+    int path = strcmp(x->path, y->path);
+    return path ? path : memcmp(x->file.b, y->file.b, sizeof x->file.b);
 }
 
 /* ---- file_outline: what a file declares, from the database. The file is found by its name: up from the name through
@@ -292,18 +293,15 @@ void fo_free(FoDecl *d, size_t n) {
     for (size_t k = 0; k < n; k++) { free(d[k].kind); free(d[k].name); free(d[k].source); }
     free(d);
 }
-static size_t fo_read(PGconn *pg, Reader *rd, const lp_id *file, FoDecl **declp, char **textp, size_t *tnp,
-                      lp_idmap *relations, lp_buf *readings) {
-    FoTree tree;
-    fo_tree(pg, file, &tree);
+static size_t fo_read_tree(const FoTree *tree, lp_idmap *roots, Reader *rd,
+                           const lp_id *file, FoDecl **declp, char **textp, size_t *tnp,
+                           lp_idmap *relations, lp_buf *readings) {
     size_t tn = 0, nv;
-    lp_idmap *roots = fo_syntax(&tree, rd, file, 1);
     const lp_id *syntax = lp_idmap_lookup(roots, file);
-    char *text = fo_tree_text(&tree, rd, file, syntax, &tn);
-    const lp_vertex *fv = fo_tree_get(&tree, file, &nv);
+    char *text = fo_tree_text(tree, rd, file, syntax, &tn);
+    const lp_vertex *fv = fo_tree_get(tree, file, &nv);
     FoClaims claims = { 0 };
-    fo_collect_claims(&tree, fv, nv, &claims);
-    fo_tree_free(&tree);
+    fo_collect_claims(tree, fv, nv, &claims);
     FoDecl *dl = calloc(claims.n ? claims.n : 1, sizeof *dl);
     size_t nd = 0;
     lp_id declared;
@@ -366,13 +364,22 @@ static size_t fo_read(PGconn *pg, Reader *rd, const lp_id *file, FoDecl **declp,
             at = d->start + 1;
         }
     }
-    lp_idmap_free(roots);
     lp_vec_free(&claims);
     if (!text) { fo_free(dl, nd); nd = tn = 0; dl=NULL; }
     *declp = dl;
     *textp = text;
     *tnp = tn;
     return nd;
+}
+static size_t fo_read(PGconn *pg, Reader *rd, const lp_id *file, FoDecl **declp, char **textp, size_t *tnp,
+                      lp_idmap *relations, lp_buf *readings) {
+    FoTree tree;
+    fo_tree(pg, file, &tree);
+    lp_idmap *roots = fo_syntax(&tree, rd, file, 1);
+    size_t n = fo_read_tree(&tree, roots, rd, file, declp, textp, tnp, relations, readings);
+    lp_idmap_free(roots);
+    fo_tree_free(&tree);
+    return n;
 }
 size_t fo_outline(PGconn *pg, Reader *rd, const lp_id *file, FoDecl **declp, char **textp, size_t *tnp) {
     return fo_read(pg, rd, file, declp, textp, tnp, NULL, NULL);
@@ -449,32 +456,43 @@ void on_file_outline(int c, const char *body) {
         HeldUp up;
         held_up(pg, &trunk.id, 1, HELD_NAME, -1, INT32_MAX, &up);
         cut=up.cut;
-        for (size_t i = 0; i < up.n; i++) {
-            if (!up.node[i].file) continue;
-            char *path = api_cw_file_name(rd, &up.node[i].id);
+        Ids ids = {0};
+        for (size_t i = 0; i < up.n; i++)
+            if (up.node[i].file) lp_push(&ids, up.node[i].id);
+        char **paths = api_cw_file_names(rd, ids.v, ids.n);
+        for (size_t i = 0; i < ids.n; i++) {
+            char *path = paths[i];
             size_t pl = strlen(path), wl = strlen(want);
             if (pl >= wl && !strcmp(path + pl - wl, want) && (pl == wl || want[0] == '/' || path[pl - wl - 1] == '/'))
-                lp_push(&files, up.node[i].id);
+                lp_push(&files, ids.v[i]);
             free(path);
         }
+        free(paths);
+        lp_vec_free(&ids);
         held_up_free(&up);
     }
     lp_buf out = { 0 };
     lp_buf_cstr(&out, "{\"database\":");
     lp_json_str(&out, PQdb(pg), strlen(PQdb(pg)));
     lp_buf_cstr(&out, ",\"files\":[");
+    char **names = api_cw_file_names(rd, files.v, files.n);
+    FoTree tree;
+    fo_trees(pg, files.v, files.n, &tree);
+    lp_idmap *roots = fo_syntax(&tree, rd, files.v, files.n);
     for (size_t f = 0; f < files.n; f++) {
         FoDecl *dl = NULL;
         char *text = NULL;
         lp_buf readings = {0};
-        size_t tn = 0, nd = fo_read(pg, rd, &files.v[f], &dl, &text, &tn, relations, &readings);
+        size_t tn = 0, nd = fo_read_tree(&tree, roots, rd, &files.v[f], &dl, &text, &tn, relations, &readings);
         if (!text) {
             lp_buf_free(&readings); lp_buf_free(&out); lp_idmap_free(relations);
+            for (size_t j=f; j<files.n; j++) free(names[j]);
+            free(names); lp_idmap_free(roots); fo_tree_free(&tree);
             lp_vec_free(&files); reader_free(rd);
             api_http(c, 422, "{\"error\":\"source or reading could not be realized completely\"}");
             return;
         }
-        char *path = api_cw_file_name(rd, &files.v[f]), fh[33];
+        char *path = names[f], fh[33];
         api_hex_id(&files.v[f], fh);
         lp_buf_fmt(&out, "%s{\"path\":", f ? "," : "");
         lp_json_str(&out, path, strlen(path));
@@ -509,6 +527,7 @@ void on_file_outline(int c, const char *body) {
         free(text);
     }
     lp_buf_fmt(&out, "],\"truncated\":%s,\"ms\":%.3f}", cut ? "true" : "false", (double)(os_monotonic_ns() - t0) / 1e6);
+    free(names); lp_idmap_free(roots); fo_tree_free(&tree);
     lp_idmap_free(relations);
     lp_vec_free(&files);
     reader_free(rd);
@@ -530,12 +549,27 @@ void on_recipe_catalog(int c, const char *body) {
     api_on_engine(c, av);
 }
 
+/* Context spans can overlap. Count each newline once and use its byte
+ * position to look up all three line numbers for each occurrence. */
+typedef lp_vec(size_t) Newlines;
+static size_t line_at(const Newlines *lines, size_t pos) {
+    size_t lo=0, hi=lines->n;
+    while (lo < hi) {
+        size_t mid=lo+(hi-lo)/2;
+        if (lines->v[mid] < pos) lo=mid+1;
+        else hi=mid;
+    }
+    return lo+1;
+}
+
 void on_code_where(int c, const char *body) {
     const char *name=api_input_text(body,api_jvalue(body,"query")?"query":"input");
     const char *under=api_optional_text(c,body,"path");
     if (!under) return;
     if (!name) { api_reply_error(c,400,"query must be nonempty",NULL); return; }
-    int limit=20, context=120, per=3, defs_only=api_jbool(body,"defines",0);
+    /* Only explicit projection options restrict a reply. A zero context or
+     * occurrence count is a valid request for metadata alone. */
+    int limit=-1, context=-1, per=-1, defs_only=api_jbool(body,"defines",0);
     if ((api_jvalue(body,"limit") && (!api_jint(body,"limit",&limit) || limit<1)) ||
         (api_jvalue(body,"context") && (!api_jint(body,"context",&context) || context<0)) ||
         (api_jvalue(body,"occurrences") && (!api_jint(body,"occurrences",&per) || per<0))) {
@@ -552,18 +586,52 @@ void on_code_where(int c, const char *body) {
     Reader *rd=reader_new(pg);
     typedef struct { CwFile rank; FoDecl *declarations; size_t count,length; char *text; } Found;
     Found *found=calloc(nfiles+1,sizeof *found); size_t nf=0;
-    for(size_t i=0;i<d.n;i++){
-        if(!d.node[i].file) continue;
-        char *path=api_cw_file_name(rd,&d.node[i].id);
-        if(under[0]&&!strstr(path,under)){ free(path); continue; }
-        Found f={0}; f.rank.file=i; f.rank.path=path;
-        f.count=fo_outline(pg,rd,&d.node[i].id,&f.declarations,&f.text,&f.length);
+    /* A file is eligible by its recorded path, before resolving any
+     * syntax. The graph walk may supply the same term in many files. */
+    Ids candidates = {0};
+    for (size_t i = 0; i < d.n; i++)
+        if (d.node[i].file) lp_push(&candidates, d.node[i].id);
+    char **paths = api_cw_file_names(rd, candidates.v, candidates.n);
+    size_t kept = 0;
+    for (size_t i = 0; i < candidates.n; i++) {
+        if (under[0] && !strstr(paths[i], under)) { free(paths[i]); continue; }
+        candidates.v[kept] = candidates.v[i];
+        paths[kept++] = paths[i];
+    }
+    candidates.n = kept;
+    FoTree tree;
+    fo_trees(pg, candidates.v, kept, &tree);
+    lp_idmap *roots = fo_syntax(&tree, rd, candidates.v, kept);
+    size_t name_length = strlen(name);
+    for (size_t i = 0; i < kept; i++) {
+        char *path = paths[i];
+        Found f = {0};
+        f.rank.file = candidates.v[i];
+        f.rank.path = path;
+        f.count = fo_read_tree(&tree, roots, rd, &candidates.v[i], &f.declarations, &f.text, &f.length, NULL, NULL);
+        if (!f.text) {
+            for (size_t j = i; j < kept; j++) free(paths[j]);
+            for (size_t j = 0; j < nf; j++) {
+                fo_free(found[j].declarations, found[j].count);
+                free(found[j].text);
+                free(found[j].rank.path);
+            }
+            free(found); free(paths); lp_vec_free(&candidates);
+            fo_tree_free(&tree); lp_idmap_free(roots);
+            reader_free(rd); held_up_free(&d);
+            api_reply_error(c,422,"a matching file could not be realized completely",NULL);
+            return;
+        }
         for(size_t k=0;k<f.count;k++) if(!strcmp(f.declarations[k].name,name)) f.rank.defines=1;
         const char *at=f.text;
-        while(at && (at=strstr(at,name))){ f.rank.occ++; at+=strlen(name); }
+        while(at && (at=strstr(at,name))){ f.rank.occ++; at+=name_length; }
         if(!f.rank.occ||(defs_only&&!f.rank.defines)){fo_free(f.declarations,f.count);free(f.text);free(path);continue;}
         found[nf++]=f;
     }
+    free(paths);
+    lp_vec_free(&candidates);
+    lp_idmap_free(roots);
+    fo_tree_free(&tree);
     /* CwFile is the first member: preserve definition-first ordering. */
     lp_sort(found,nf,sizeof *found,cw_file_cmp);
     char idh[33]; api_hex_id(&trunk.id,idh);
@@ -571,10 +639,10 @@ void on_code_where(int c, const char *body) {
     lp_buf_cstr(&out,"{\"query\":"); lp_json_str(&out,name,strlen(name));
     lp_buf_fmt(&out,",\"id\":\"%s\",\"database\":",idh); lp_json_str(&out,PQdb(pg),strlen(PQdb(pg)));
     lp_buf_fmt(&out,",\"levels\":%d,\"nodes\":%zu,\"files\":%zu,\"cut\":%s,\"hits\":[",
-               d.levels,d.n,nf,(d.cut || nf>(size_t)limit)?"true":"false");
+               d.levels,d.n,nf,(d.cut || (limit>=0 && nf>(size_t)limit))?"true":"false");
     size_t shown=0;
-    for(size_t f=0;f<nf&&shown<(size_t)limit;f++){
-        Found *file=&found[f]; char fh[33]; api_hex_id(&d.node[file->rank.file].id,fh);
+    for(size_t f=0;f<nf&&(limit<0 || shown<(size_t)limit);f++){
+        Found *file=&found[f]; char fh[33]; api_hex_id(&file->rank.file,fh);
         lp_buf_fmt(&out,"%s{\"path\":",shown?",":""); lp_json_str(&out,file->rank.path,strlen(file->rank.path));
         lp_buf_fmt(&out,",\"file\":\"%s\",\"defines\":[",fh);
         int nk=0;
@@ -586,25 +654,30 @@ void on_code_where(int c, const char *body) {
             if(nk++) lp_buf_byte(&out,',');
             lp_json_str(&out,decl->kind,strlen(decl->kind));
         }
-        lp_buf_fmt(&out,"],\"occurrences\":%d,\"at\":[",file->rank.occ);
-        const char *at=file->text; int emitted=0;
-        while(emitted<per&&(at=strstr(at,name))){
+        lp_buf_fmt(&out,"],\"occurrences\":%zu,\"at\":[",file->rank.occ);
+        Newlines lines={0};
+        if (per!=0) for (size_t p=0;p<file->length;p++)
+            if (file->text[p]=='\n') lp_push(&lines,p);
+        const char *at=file->text; size_t emitted=0;
+        while((per<0 || emitted<(size_t)per)&&(at=strstr(at,name))){
             size_t position=(size_t)(at-file->text),start=position,end=position+strlen(name);
             long holder=fo_holder(file->declarations,file->count,position);
             if(holder>=0){start=file->declarations[holder].start;end=start+file->declarations[holder].length;}
             else {while(start&&file->text[start-1]!='\n')start--;while(end<file->length&&file->text[end]!='\n')end++;}
-            size_t line=cw_lines(file->text,position),line0=cw_lines(file->text,start),line1=cw_lines(file->text,end)-(end>start&&file->text[end-1]=='\n');
+            size_t line=line_at(&lines,position),line0=line_at(&lines,start),line1=line_at(&lines,end)-(end>start&&file->text[end-1]=='\n');
             lp_buf_fmt(&out,"%s{\"line\":%zu,\"line0\":%zu,\"line1\":%zu,\"context\":",emitted?",":"",line,line0,line1);
-            size_t bytes=end-start; if(bytes>(size_t)context) bytes=(size_t)context;
+            size_t bytes=end-start; if(context>=0 && bytes>(size_t)context) bytes=(size_t)context;
             while(bytes&&((uint8_t)file->text[start+bytes]&0xc0)==0x80)bytes--;
             lp_json_str(&out,file->text+start,bytes);
+            lp_buf_fmt(&out,",\"context_truncated\":%s",bytes<end-start?"true":"false");
             lp_buf_cstr(&out,",\"enclosing\":");
             size_t head=strcspn(file->text+start,"\r\n");if(head>end-start)head=end-start;
             while(head&&((uint8_t)file->text[start+head]&0xc0)==0x80)head--;
             lp_json_str(&out,file->text+start,head);
             lp_buf_byte(&out,'}');emitted++;at+=strlen(name);
         }
-        lp_buf_cstr(&out,"]}");shown++;
+        lp_vec_free(&lines);
+        lp_buf_fmt(&out,"],\"occurrences_truncated\":%s}",emitted<file->rank.occ?"true":"false");shown++;
     }
     lp_buf_fmt(&out,"],\"shown\":%zu,\"walk_ms\":%.3f,\"ms\":%.3f}",shown,walk_ms,(double)(os_monotonic_ns()-t0)/1e6);
     for(size_t f=0;f<nf;f++){fo_free(found[f].declarations,found[f].count);free(found[f].text);free(found[f].rank.path);}
