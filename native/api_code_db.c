@@ -5,96 +5,31 @@
  * A file is a trunk [metadata, content]; a recipe with a grammar records its content as the syntax tree, so the nodes
  * above a name are its enclosing expressions, statements and declarations, and above them the file. Nothing is read
  * from a working tree: the path is the file's own pathname record, the text and lines are the recorded content. */
-/* Read the metadata branch only. Fetch a whole level for all candidate files
- * before visiting the next one. Realizing file bodies to discover paths is
- * expensive and skips the metadata that actually identifies a source. */
-typedef struct {
-    lp_id record, path, name;
-    int have_record, have_path, have_name;
-} FileLocation;
-
+/* Paths come from the same packed metadata reader used by code repair.
+ * Each occurrence owns its result, even when two files have the same id. */
 char **api_cw_file_names(Reader *rd, const lp_id *files, size_t count) {
-    lp_id pathname, filename, packaging;
-    lp_text_id(TX, "pathname", 8, &pathname);
-    lp_text_id(TX, "filename", 8, &filename);
-    lp_text_id(TX, "packaging", 9, &packaging);
-    FileLocation *loc = calloc(count ? count : 1, sizeof *loc);
-    char **paths = calloc(count ? count : 1, sizeof *paths);
-    lp_vec(lp_id) level = {0}, keys = {0}, values = {0};
-    reader_prefetch_direct(rd, files, count);
-    for (size_t i = 0; i < count; ++i) {
-        loc[i].have_record = reader_parts(rd, files + i, &loc[i].record, 1) == 1;
-        if (loc[i].have_record) lp_push(&level, loc[i].record);
+    ReaderFileMeta *meta = calloc(count, sizeof *meta);
+    char **paths = calloc(count, sizeof *paths);
+    reader_file_meta_many(rd, files, count, meta);
+    for (size_t i = 0; i < count; i++) {
+        if (meta[i].pathname) {
+            paths[i] = meta[i].pathname;
+            meta[i].pathname = NULL;
+        } else if (meta[i].filename) {
+            paths[i] = meta[i].filename;
+            meta[i].filename = NULL;
+        } else paths[i] = strdup("");
+        reader_file_meta_free(meta + i);
     }
-    /* file_close wraps the OS record once when a product has packaging. */
-    while (level.n) {
-        reader_prefetch_direct(rd, level.v, level.n);
-        keys.n = 0;
-        for (size_t i = 0; i < level.n; ++i) {
-            size_t n = reader_parts(rd, level.v+i, NULL, 0);
-            if (!n) continue;
-            lp_vec_reserve(&keys, keys.n + n);
-            keys.n += reader_parts(rd, level.v+i, keys.v+keys.n, n);
-        }
-        reader_prefetch_direct(rd, keys.v, keys.n);
-        level.n = 0;
-        for (size_t i = 0; i < count; ++i) {
-            FileLocation *f = loc+i;
-            if (!f->have_record) continue;
-            f->have_record = 0;
-            lp_id pair[3], first;
-            size_t n = reader_parts(rd, &f->record, NULL, 0);
-            if (!n) continue;
-            lp_vec_reserve(&keys, n);
-            reader_parts(rd, &f->record, keys.v, n);
-            first = keys.v[0];
-            bool wrapped = false;
-            for (size_t j = 0; j < n; ++j) {
-                if (reader_parts(rd, keys.v+j, pair, 3) != 2) continue;
-                if (lp_id_eq(pair, &pathname)) { f->path = pair[1]; f->have_path = 1; }
-                if (lp_id_eq(pair, &filename)) { f->name = pair[1]; f->have_name = 1; }
-                if (lp_id_eq(pair, &packaging)) wrapped = true;
-            }
-            if (wrapped && !f->have_name && !f->have_path && !lp_id_eq(&first, &f->record)) {
-                f->record = first;
-                f->have_record = 1;
-                lp_push(&level, first);
-            } else if (f->have_path) lp_push(&values, f->path);
-            else if (f->have_name) lp_push(&values, f->name);
-        }
-    }
-    reader_prefetch(rd, values.v, values.n, 0);
-    for (size_t i = 0; i < count; ++i) {
-        FileLocation *f = loc+i;
-        if (!f->have_path) { paths[i] = f->have_name ? reader_text(rd, &f->name, 0) : strdup(""); continue; }
-        size_t n = f->have_name && lp_id_eq(&f->path, &f->name) ? 0 : reader_parts(rd, &f->path, NULL, 0);
-        lp_vec_reserve(&keys, n ? n : 1);
-        if (n) reader_parts(rd, &f->path, keys.v, n);
-        else { keys.v[0] = f->path; n = 1; }
-        lp_buf out = {0};
-        for (size_t j = 0; j < n; ++j) {
-            char *part = reader_text(rd, keys.v+j, 0);
-            lp_buf_byte(&out, '/');
-            lp_buf_cstr(&out, part);
-            free(part);
-        }
-        lp_buf_byte(&out, 0);
-        paths[i] = (char *)out.b;
-    }
-    lp_vec_free(&values);
-    lp_vec_free(&keys);
-    lp_vec_free(&level);
-    free(loc);
+    free(meta);
     return paths;
 }
 
 char *api_cw_file_name(Reader *rd, const lp_id *file) {
-    ReaderFileMeta m = { 0 };
-    if (!reader_file_meta(rd, file, &m)) return strdup("");
-    char *out = m.pathname ? m.pathname : m.filename ? m.filename : strdup("");
-    if (m.pathname && m.filename) free(m.filename);
-    free(m.syntax);
-    return out;
+    char **paths = api_cw_file_names(rd, file, 1);
+    char *path = paths[0];
+    free(paths);
+    return path;
 }
 
 size_t cw_lines(const char *text, size_t upto) {
