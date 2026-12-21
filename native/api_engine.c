@@ -29,7 +29,7 @@ static lp_json *describe(int c, char **raw) {
     char *av[] = {(char *)ENGINE, "describe", NULL};
     int code = -1;
     lp_json *j = NULL;
-    if (os_run_captured(av, 0, (size_t)1 << 22, raw, &code) && !code && *raw)
+    if (os_run_captured(av, 0, LP_CAPTURE_ALL, raw, &code) && !code && *raw)
         j = lp_json_parse(*raw, strlen(*raw));
     if (j && lp_json_kind(j, lp_json_get(j, 0, "operations")) == LP_JSON_ARRAY) return j;
     if (j) lp_json_free(j);

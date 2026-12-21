@@ -374,7 +374,7 @@ static char *bridge_query(const char *query, lp_buf *info, double *ms, const cha
         char *av[] = { (char *)ENGINE, "translate", "-n", concepts, "--", (char *)w, (char *)lang, (char *)lang, NULL };
         char *log = NULL;
         int code = 0;
-        if (!os_run_captured(av, 20, (size_t)1 << 22, &log, &code) || code != 0) {
+        if (!os_run_captured(av, 20, LP_CAPTURE_ALL, &log, &code) || code != 0) {
             free(log); lp_buf_free(&out); lp_buf_free(&seen);
             *error = "{\"error\":\"vocabulary bridge engine execution failed\"}";
             return NULL;

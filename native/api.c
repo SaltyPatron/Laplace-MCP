@@ -218,11 +218,14 @@ int api_jint(const char *body, const char *key, int *out) {
 
 /* Borrow decoded JSON strings until api_http clears the request. Validate
  * the entire list first to preserve the caller's array ordinals. */
-const char *api_input_text(const char *body, const char *key) {
-    const lp_json *j = api_jdoc(body);
+const char *api_input_field(const lp_json *j, const char *key) {
     size_t n = 0;
     const char *s = lp_json_string(j, lp_json_get(j, LP_JSON_ROOT, key), &n);
     return s && n && !memchr(s, 0, n) ? s : NULL;
+}
+
+const char *api_input_text(const char *body, const char *key) {
+    return api_input_field(api_jdoc(body), key);
 }
 
 /* Borrow until the request ends. Losing a long path filter would broaden a

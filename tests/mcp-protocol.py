@@ -38,6 +38,11 @@ def main() -> int:
         {"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "embeddings", "arguments": {"input": ["hello", "world"]}}},
         {"jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": {"name": "embeddings", "arguments": {"input": " ".join(f"w{i}" for i in range(300))}}},
     ]
+    invalid_turns = ({"input": "a\0b"}, {"user": "a\0b"}, {"session": "a\0b"},
+                     {"session": ""}, {"user": "--write"}, {"receipt": 1})
+    for i, invalid in enumerate(invalid_turns, 18):
+        requests.append({"jsonrpc": "2.0", "id": i, "method": "tools/call", "params": {
+            "name": "turn", "arguments": {"input": "x", "read": True, **invalid}}})
     payload = "\n".join(json.dumps(r) for r in requests) + "\n"
     proc = subprocess.run([lpm, "mcp"], input=payload, text=True, capture_output=True, timeout=30)
     if proc.returncode != 0:
@@ -61,6 +66,8 @@ def main() -> int:
     assert len(tools) >= 38, f"expected >=38 tools, got {len(tools)}"
     assert "display" in tools["search"]["inputSchema"]["properties"]
     assert "oneOf" in tools["embeddings"]["inputSchema"]["properties"]["input"]
+    for i in range(18, 18 + len(invalid_turns)):
+        assert by_id[i]["result"]["isError"] and "invalid turn arguments" in by_id[i]["result"]["content"][0]["text"]
 
     assert by_id[3]["error"]["code"] == -32602
     assert by_id[long_id]["error"]["code"] == -32602
