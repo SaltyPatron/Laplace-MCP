@@ -65,7 +65,7 @@ target_compile_options(lpm_lib PRIVATE ${LP_C_FLAGS})
 target_link_libraries(lpm_lib PRIVATE Laplace::text Laplace::laplace_static Laplace::math BLAKE3::blake3 ${LP_SYSLIBS})
 
 # lpm: the commands and the service (serve).
-add_executable(lpm_program native/main.c native/api.c native/api_serve.c native/api_mcp.c native/api_operations.c native/api_engine.c native/api_substrate.c native/api_search.c native/api_code_db.c native/api_code_graph.c native/api_catalog.c native/api_chess.c native/api_chess_games.c native/api_math.c native/db_bridge.c)
+add_executable(lpm_program native/main.c native/api.c native/api_serve.c native/api_mcp.c native/api_operations.c native/api_engine.c native/api_substrate.c native/api_search.c native/api_code_db.c native/api_code_graph.c native/api_catalog.c native/api_chess.c native/api_chess_games.c native/api_chess_replay.c native/api_chess_fide.c native/api_chess_audit.c native/api_math.c native/db_bridge.c)
 laplace_utf8_executable(lpm_program)
 set_target_properties(lpm_program PROPERTIES OUTPUT_NAME lpm)
 target_include_directories(lpm_program PRIVATE native ${CMAKE_CURRENT_BINARY_DIR}

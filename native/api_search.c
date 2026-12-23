@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "api_internal.h"
+#include <unicode/uchar.h>
 #include <errno.h>
 
 /* ---- code_search over the substrate: what an ingested source's files hold, read off the containment index. Nothing is
@@ -52,8 +53,13 @@ static int seg_word(const char *s, const Seg *g) {
     return 0;
 }
 static int seg_space(const char *s, const Seg *g) {
-    for (size_t i = 0; i < g->len; i++) if (!isspace((unsigned char)s[g->at + i])) return 0;
-    return 1;
+    size_t pos = 0;
+    while (pos < g->len) {
+        uint32_t cp = 0;
+        if (!lp_utf8_next((const uint8_t *)(s + g->at), g->len, &pos, &cp)) return 0;
+        if (!u_isUWhiteSpace((UChar32)cp)) return 0;
+    }
+    return g->len > 0;
 }
 static void term_add(Terms *t, const char *s, size_t at, size_t len) {
     if (!len) return;
@@ -324,9 +330,29 @@ static int env_count(int c, const char *name, int64_t dflt, int64_t *out) {
 
 static int bridge_word_ok(const char *w) {
     size_t l = strlen(w);
-    if (l < 2 || l > 48) return 0;
-    for (const char *p = w; *p; p++)
-        if (!isalpha((unsigned char)*p) && *p != ' ' && *p != '-') return 0;
+    if (l < 2 || l > 64) return 0;
+    size_t pos = 0, ncp = 0;
+    while (pos < l) {
+        uint32_t cp = 0;
+        if (!lp_utf8_next((const uint8_t *)w, l, &pos, &cp)) return 0;
+        if (!u_isalpha((UChar32)cp) && cp != ' ' && cp != '-') return 0;
+        ncp++;
+    }
+    return ncp >= 2 && ncp <= 48;
+}
+static int bridge_fold_utf8(const char *src, size_t len, char *out, size_t cap) {
+    size_t pos = 0, w = 0;
+    while (pos < len) {
+        uint32_t cp = 0;
+        if (!lp_utf8_next((const uint8_t *)src, len, &pos, &cp)) return 0;
+        UChar32 fc = u_foldCase((UChar32)cp, U_FOLD_CASE_DEFAULT);
+        uint8_t enc[4];
+        size_t elen = lp_utf8_put((uint32_t)fc, enc);
+        if (w + elen >= cap) return 0;
+        memcpy(out + w, enc, elen);
+        w += elen;
+    }
+    out[w] = 0;
     return 1;
 }
 static int bridge_has(const char *list, const char *w) {     /* list: "\na\nb\n" */
@@ -391,17 +417,20 @@ static char *bridge_query(const char *query, lp_buf *info, double *ms, const cha
                     while (*q == ' ' || *q == ',') q++;
                     char *e = q;
                     while (*e && *e != ',') e++;
-                    char syn[64];
+                    char syn[96], key_fold[128];
                     size_t yl = (size_t)(e - q);
                     while (yl && q[yl - 1] == ' ') yl--;
                     if (yl && yl < sizeof syn) {
-                        for (size_t i = 0; i < yl; i++) syn[i] = (char)tolower((unsigned char)q[i]);
+                        memcpy(syn, q, yl);
                         syn[yl] = 0;
+                        if (!bridge_fold_utf8(syn, yl, key_fold, sizeof key_fold)) {
+                            memcpy(key_fold, syn, yl + 1);
+                        }
                         lp_buf_byte(&seen, 0);
-                        int dup = bridge_has((const char *)seen.b, syn);
+                        int dup = bridge_has((const char *)seen.b, key_fold);
                         seen.n--;
                         if (bridge_word_ok(syn) && !dup && listed < 8) {
-                            lp_buf_fmt(&seen, "%s\n", syn);
+                            lp_buf_fmt(&seen, "%s\n", key_fold);
                             lp_buf_fmt(&out, " %s", syn);
                             if (listed) lp_buf_byte(&wj, ',');
                             lp_json_str(&wj, syn, strlen(syn));

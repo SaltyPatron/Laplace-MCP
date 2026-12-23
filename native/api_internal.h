@@ -130,6 +130,8 @@ void on_chess_players(int c, const char *body);
 void on_chess_player(int c, const char *body);
 void on_chess_games(int c, const char *body);
 void on_chess_game(int c, const char *body);
+void on_chess_game_audit(int c, const char *body);
+void on_chess_player_audit(int c, const char *body);
 void on_math_lookup(int c, const char *body);
 /* The wire limit also applies to Engine packages predating the CLI bound. */
 #define LPM_PROOF_MAX_WITNESSES 64

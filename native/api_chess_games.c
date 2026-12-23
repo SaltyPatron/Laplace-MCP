@@ -7,86 +7,8 @@
  *   clocks  [c_0, ..., c_{n-1}] integer deciseconds per ply ('-' where absent)
  * SAN, UCI, FEN, [%clk], and PGN headers are synthesized at this read edge from the canonical board trajectory and
  * positional occurrence slots; zero KVP tag pairs, raw FENs, or [%clk] strings exist in the database. */
-#define _GNU_SOURCE
-#include "api_internal.h"
-#include "chess_rules.h"
-#include "chess_search.h"
+#include "api_chess_internal.h"
 
-/* Batch size affects transfer only. Every record is consumed, including
- * the final incomplete batch. */
-#define RECORD_BATCH 16384
-
-typedef struct {
-    lp_id fide_node, name, elo;
-    uint8_t has_fide, has_name, has_elo;
-} SeatInfo;
-
-typedef struct {
-    lp_id rec, line, meta, clocks, notes;
-    uint8_t has_line, has_meta, has_clocks, has_notes, replays;
-    SeatInfo seat[2];
-    uint32_t res_cp;              /* '1', '0', '=', '*', or 0 when no meta */
-    lp_id date, event, site, round, eco, tc, variant, counters;
-    uint8_t has_date, has_event, has_site, has_round, has_eco, has_tc, has_variant, has_counters;
-    int64_t order;
-    int side;                     /* 0 White, 1 Black, -1 none */
-} Game;
-
-typedef struct { Game *g; size_t n, cap; Reader *rd; } Load;
-
-static lp_id T_FIDE;
-static lp_id T_FIDE_NAME, T_CHESSCOM_USER, T_LICHESS_USER;
-static lp_id T_FIDE_FED, T_FIDE_STD, T_FIDE_RAPID, T_FIDE_BLITZ, T_BIRTH_YEAR;
-
-static const char *const FIDE_TITLES[] = {
-    "GM", "IM", "FM", "CM", "WGM", "WIM", "WFM", "WCM", "WH", "HGM", "AGM", "AIM", "AFM", "ACM"
-};
-static const char *const FIDE_SEXES[] = { "M", "F" };
-static const char *const FIDE_FLAGS[] = { "i", "wi", "w" };
-enum {
-    N_FIDE_TITLES = (int)(sizeof(FIDE_TITLES) / sizeof(FIDE_TITLES[0])),
-    N_FIDE_SEXES  = (int)(sizeof(FIDE_SEXES)  / sizeof(FIDE_SEXES[0])),
-    N_FIDE_FLAGS  = (int)(sizeof(FIDE_FLAGS)  / sizeof(FIDE_FLAGS[0]))
-};
-static lp_id T_FIDE_TITLES[N_FIDE_TITLES];
-static lp_id T_FIDE_SEXES[N_FIDE_SEXES];
-static lp_id T_FIDE_FLAGS[N_FIDE_FLAGS];
-
-static int fide_ready(void){
-    static int done = 0;
-    if (done) return 1;
-    if (!TX) return 0;
-    if (!lp_text_id(TX, "FIDE", 4, &T_FIDE)) return 0;
-    if (!lp_text_id(TX, "FIDE registered player name", 27, &T_FIDE_NAME)) return 0;
-    if (!lp_text_id(TX, "Chess.com username", 18, &T_CHESSCOM_USER)) return 0;
-    if (!lp_text_id(TX, "Lichess username", 16, &T_LICHESS_USER)) return 0;
-    if (!lp_text_id(TX, "FIDE federation code", 20, &T_FIDE_FED)) return 0;
-    if (!lp_text_id(TX, "FIDE standard rating", 20, &T_FIDE_STD)) return 0;
-    if (!lp_text_id(TX, "FIDE rapid rating", 17, &T_FIDE_RAPID)) return 0;
-    if (!lp_text_id(TX, "FIDE blitz rating", 17, &T_FIDE_BLITZ)) return 0;
-    if (!lp_text_id(TX, "birth year", 10, &T_BIRTH_YEAR)) return 0;
-    for (int i = 0; i < N_FIDE_TITLES; i++)
-        if (!lp_text_id(TX, FIDE_TITLES[i], strlen(FIDE_TITLES[i]), &T_FIDE_TITLES[i])) return 0;
-    for (int i = 0; i < N_FIDE_SEXES; i++)
-        if (!lp_text_id(TX, FIDE_SEXES[i], strlen(FIDE_SEXES[i]), &T_FIDE_SEXES[i])) return 0;
-    for (int i = 0; i < N_FIDE_FLAGS; i++)
-        if (!lp_text_id(TX, FIDE_FLAGS[i], strlen(FIDE_FLAGS[i]), &T_FIDE_FLAGS[i])) return 0;
-    done = 1;
-    return 1;
-}
-static int fide_title_index(const lp_id *id){
-    for (int i = 0; i < N_FIDE_TITLES; i++) if (lp_id_eq(id, &T_FIDE_TITLES[i])) return i;
-    return -1;
-}
-static const char *fide_sex_str(const lp_id *id){
-    for (int i = 0; i < N_FIDE_SEXES; i++) if (lp_id_eq(id, &T_FIDE_SEXES[i])) return FIDE_SEXES[i];
-    return NULL;
-}
-static const char *fide_flag_str(const lp_id *id){
-    for (int i = 0; i < N_FIDE_FLAGS; i++) if (lp_id_eq(id, &T_FIDE_FLAGS[i])) return FIDE_FLAGS[i];
-    return NULL;
-}
-static void unavailable(int c){ api_http(c, 503, "{\"error\":\"database\"}"); }
 static int chess_page(int c,const char *body,int *limit,int *offset,int *opponents){
     if ((api_jvalue(body,"limit") && (!api_jint(body,"limit",limit) || *limit<1)) ||
         (api_jvalue(body,"offset") && (!api_jint(body,"offset",offset) || *offset<0)) ||
@@ -97,11 +19,10 @@ static int chess_page(int c,const char *body,int *limit,int *offset,int *opponen
     }
     return 1;
 }
-static int is_cp(const lp_id *id){ return lp_tier0_codepoint(T0, id) >= 0; }
-static int cp_is(const lp_id *id, uint32_t c){ return lp_tier0_codepoint(T0, id) == (int64_t)c; }
+int lp_chess_is_cp(const lp_id *id){ return lp_tier0_codepoint(T0, id) >= 0; }
+int lp_chess_cp_is(const lp_id *id, uint32_t c){ return lp_tier0_codepoint(T0, id) == (int64_t)c; }
 
-typedef struct { lp_id *id; uint32_t *said; size_t n; } Verts;
-static Verts verts_of(const uint8_t *ewkb, size_t len){
+Verts lp_chess_verts_of(const uint8_t *ewkb, size_t len){
     Verts v = { 0 };
     size_t nv = lp_path_vertices(ewkb, len, NULL, 0);
     if (!nv) return v;
@@ -118,17 +39,16 @@ static Verts verts_of(const uint8_t *ewkb, size_t len){
     free(x);
     return v;
 }
-static void verts_free(Verts *v){ free(v->id); free(v->said); memset(v, 0, sizeof *v); }
+void lp_chess_verts_free(Verts *v){ free(v->id); free(v->said); memset(v, 0, sizeof *v); }
 
-typedef struct { lp_idmap *at; Verts *v; size_t n; } Paths;
-static void paths_init(Paths *p){ memset(p, 0, sizeof *p); p->at = lp_idmap_sized(sizeof(int)); }
-static void paths_add_ids(PGconn *pg, const lp_id *ids, size_t n, Paths *p){
-    if (!p->at) paths_init(p);
+void lp_chess_paths_init(Paths *p){ memset(p, 0, sizeof *p); p->at = lp_idmap_sized(sizeof(int)); }
+void lp_chess_paths_add_ids(PGconn *pg, const lp_id *ids, size_t n, Paths *p){
+    if (!p->at) lp_chess_paths_init(p);
     if (!n) return;
     lp_vec(lp_id) fresh_ids = { 0 };
     lp_idmap *queued = lp_idmap_new();
     for (size_t i = 0; i < n; i++) {
-        if (is_cp(&ids[i]) || lp_idmap_find(p->at, &ids[i]) >= 0) continue;
+        if (lp_chess_is_cp(&ids[i]) || lp_idmap_find(p->at, &ids[i]) >= 0) continue;
         bool fr; lp_idmap_put(queued, &ids[i], &fr);
         if (fr) lp_push(&fresh_ids, ids[i]);
     }
@@ -143,25 +63,25 @@ static void paths_add_ids(PGconn *pg, const lp_id *ids, size_t n, Paths *p){
             bool fr; size_t s = lp_idmap_put(p->at, &h[k].entity, &fr);
             if (!fr) continue;
             *(int *)lp_idmap_at(p->at, s) = (int)p->n;
-            p->v[p->n++] = verts_of(h[k].path, (size_t)h[k].path_len);
+            p->v[p->n++] = lp_chess_verts_of(h[k].path, (size_t)h[k].path_len);
         }
     }
     holds_free(h, nh);
 }
-static void paths_read(PGconn *pg, const lp_id *ids, size_t n, Paths *p){ paths_init(p); paths_add_ids(pg, ids, n, p); }
-static const Verts *path_at(const Paths *p, const lp_id *id){
+void lp_chess_paths_read(PGconn *pg, const lp_id *ids, size_t n, Paths *p){ lp_chess_paths_init(p); lp_chess_paths_add_ids(pg, ids, n, p); }
+const Verts *lp_chess_path_at(const Paths *p, const lp_id *id){
     if (!p->at) return NULL;
     int64_t s = lp_idmap_find(p->at, id);
     return s < 0 ? NULL : &p->v[*(int *)lp_idmap_at(p->at, (size_t)s)];
 }
-static void paths_free(Paths *p){
-    for (size_t i = 0; i < p->n; i++) verts_free(&p->v[i]);
+void lp_chess_paths_free(Paths *p){
+    for (size_t i = 0; i < p->n; i++) lp_chess_verts_free(&p->v[i]);
     free(p->v);
     if (p->at) lp_idmap_free(p->at);
     memset(p, 0, sizeof *p);
 }
 
-static int parse_uint_str(const char *s, unsigned *out){
+int lp_chess_parse_uint_str(const char *s, unsigned *out){
     if (!s || !*s || strlen(s) > 9) return 0;
     unsigned v = 0;
     for (const char *p = s; *p; p++) {
@@ -171,9 +91,9 @@ static int parse_uint_str(const char *s, unsigned *out){
     *out = v;
     return 1;
 }
-static int uint_from_reader(Reader *rd, const lp_id *id, unsigned *out){
+int lp_chess_uint_from_reader(Reader *rd, const lp_id *id, unsigned *out){
     char *t = reader_text(rd, id, 32);
-    int ok = parse_uint_str(t, out);
+    int ok = lp_chess_parse_uint_str(t, out);
     free(t);
     return ok;
 }
@@ -182,7 +102,7 @@ static int is_meta_verts(const Verts *v){
     if (!v || v->n != 10) return 0;
     int64_t r = lp_tier0_codepoint(T0, &v->id[1]);
     if (r != '1' && r != '0' && r != '=' && r != '*') return 0;
-    return cp_is(&v->id[0], '-') || v->said[0] == LP_SAID_TUPLE;
+    return lp_chess_cp_is(&v->id[0], '-') || v->said[0] == LP_SAID_TUPLE;
 }
 static void decode_seat_verts(const Verts *sv, SeatInfo *out){
     memset(out, 0, sizeof *out);
@@ -190,123 +110,123 @@ static void decode_seat_verts(const Verts *sv, SeatInfo *out){
     size_t ni = sv->n == 3 ? 1 : 0, ei = sv->n == 3 ? 2 : 1;
     if (sv->n == 3) { out->fide_node = sv->id[0]; out->has_fide = 1; }
     out->name = sv->id[ni];
-    out->has_name = !cp_is(&sv->id[ni], '-');
-    if (!cp_is(&sv->id[ei], '-')) { out->elo = sv->id[ei]; out->has_elo = 1; }
+    out->has_name = !lp_chess_cp_is(&sv->id[ni], '-');
+    if (!lp_chess_cp_is(&sv->id[ei], '-')) { out->elo = sv->id[ei]; out->has_elo = 1; }
 }
 
 /* Batch-hydrate Game structs (G -> meta -> seats -> seat_0/seat_1 -> composite date/tc/counters/fide).
  * mode 0: seat IDs only (unfiltered roster); mode 1: date/elo/variant for sorting & summaries; mode 2: full single-game tags. */
 static void games_load_range(PGconn *pg, Load *L, size_t begin, size_t end, int mode){
     if (begin >= end) return;
-    Paths p; paths_init(&p);
+    Paths p; lp_chess_paths_init(&p);
     lp_vec(lp_id) q = { 0 };
     for (size_t i = begin; i < end; i++) lp_push(&q, L->g[i].rec);
-    paths_add_ids(pg, q.v, q.n, &p); q.n = 0;
+    lp_chess_paths_add_ids(pg, q.v, q.n, &p); q.n = 0;
 
     for (size_t i = begin; i < end; i++) {
-        const Verts *v = path_at(&p, &L->g[i].rec);
+        const Verts *v = lp_chess_path_at(&p, &L->g[i].rec);
         if (!v) continue;
         if (v->n >= 2 && (v->said[0] == LP_SAID_TUPLE || v->said[0] == LP_SAID_METADATA)) lp_push(&q, v->id[0]);
         if (v->n >= 2 && (v->said[1] == LP_SAID_TUPLE || v->said[1] == LP_SAID_METADATA)) lp_push(&q, v->id[1]);
     }
-    paths_add_ids(pg, q.v, q.n, &p); q.n = 0;
+    lp_chess_paths_add_ids(pg, q.v, q.n, &p); q.n = 0;
 
     for (size_t i = begin; i < end; i++) {
         Game *g = &L->g[i];
-        const Verts *v = path_at(&p, &g->rec);
+        const Verts *v = lp_chess_path_at(&p, &g->rec);
         if (!v) { g->line = g->rec; g->has_line = 1; g->replays = 1; continue; }
-        const Verts *m0 = v->n == 2 && (v->said[0] == LP_SAID_TUPLE || v->said[0] == LP_SAID_METADATA) ? path_at(&p, &v->id[0]) : NULL;
-        const Verts *m1 = v->n >= 2 && v->n <= 4 && (v->said[1] == LP_SAID_TUPLE || v->said[1] == LP_SAID_METADATA) ? path_at(&p, &v->id[1]) : NULL;
+        const Verts *m0 = v->n == 2 && (v->said[0] == LP_SAID_TUPLE || v->said[0] == LP_SAID_METADATA) ? lp_chess_path_at(&p, &v->id[0]) : NULL;
+        const Verts *m1 = v->n >= 2 && v->n <= 4 && (v->said[1] == LP_SAID_TUPLE || v->said[1] == LP_SAID_METADATA) ? lp_chess_path_at(&p, &v->id[1]) : NULL;
         if (is_meta_verts(m0)) {
             g->meta = v->id[0]; g->has_meta = 1; g->replays = 0;
         } else if (is_meta_verts(m1)) {
             g->line = v->id[0]; g->has_line = 1; g->replays = 1;
             g->meta = v->id[1]; g->has_meta = 1;
-            if (v->n >= 3 && !cp_is(&v->id[2], '-')) { g->clocks = v->id[2]; g->has_clocks = 1; }
-            if (v->n >= 4 && !cp_is(&v->id[3], '-')) { g->notes = v->id[3]; g->has_notes = 1; }
+            if (v->n >= 3 && !lp_chess_cp_is(&v->id[2], '-')) { g->clocks = v->id[2]; g->has_clocks = 1; }
+            if (v->n >= 4 && !lp_chess_cp_is(&v->id[3], '-')) { g->notes = v->id[3]; g->has_notes = 1; }
         } else {
             g->line = g->rec; g->has_line = 1; g->replays = 1;
         }
         if (!g->has_meta) continue;
         const Verts *mv = is_meta_verts(m0) ? m0 : m1;
-        if (!cp_is(&mv->id[0], '-')) lp_push(&q, mv->id[0]);
-        if (mode >= 1 && !cp_is(&mv->id[2], '-') && mv->said[2] == LP_SAID_TUPLE) lp_push(&q, mv->id[2]);
-        if (mode >= 2 && !cp_is(&mv->id[7], '-') && mv->said[7] == LP_SAID_TUPLE) lp_push(&q, mv->id[7]);
-        if (mode >= 2 && !cp_is(&mv->id[9], '-') && mv->said[9] == LP_SAID_TUPLE) lp_push(&q, mv->id[9]);
+        if (!lp_chess_cp_is(&mv->id[0], '-')) lp_push(&q, mv->id[0]);
+        if (mode >= 1 && !lp_chess_cp_is(&mv->id[2], '-') && mv->said[2] == LP_SAID_TUPLE) lp_push(&q, mv->id[2]);
+        if (mode >= 2 && !lp_chess_cp_is(&mv->id[7], '-') && mv->said[7] == LP_SAID_TUPLE) lp_push(&q, mv->id[7]);
+        if (mode >= 2 && !lp_chess_cp_is(&mv->id[9], '-') && mv->said[9] == LP_SAID_TUPLE) lp_push(&q, mv->id[9]);
     }
-    paths_add_ids(pg, q.v, q.n, &p); q.n = 0;
+    lp_chess_paths_add_ids(pg, q.v, q.n, &p); q.n = 0;
 
     for (size_t i = begin; i < end; i++) {
         Game *g = &L->g[i];
         if (!g->has_meta) continue;
-        const Verts *mv = path_at(&p, &g->meta);
+        const Verts *mv = lp_chess_path_at(&p, &g->meta);
         if (!mv || mv->n != 10) continue;
-        const Verts *sv = !cp_is(&mv->id[0], '-') ? path_at(&p, &mv->id[0]) : NULL;
+        const Verts *sv = !lp_chess_cp_is(&mv->id[0], '-') ? lp_chess_path_at(&p, &mv->id[0]) : NULL;
         if (sv && sv->n == 2) { lp_push(&q, sv->id[0]); lp_push(&q, sv->id[1]); }
     }
-    paths_add_ids(pg, q.v, q.n, &p); q.n = 0;
+    lp_chess_paths_add_ids(pg, q.v, q.n, &p); q.n = 0;
 
     if (mode >= 2) {
         for (size_t i = begin; i < end; i++) {
             Game *g = &L->g[i];
             if (!g->has_meta) continue;
-            const Verts *mv = path_at(&p, &g->meta);
+            const Verts *mv = lp_chess_path_at(&p, &g->meta);
             if (!mv || mv->n != 10) continue;
-            const Verts *sv = !cp_is(&mv->id[0], '-') ? path_at(&p, &mv->id[0]) : NULL;
+            const Verts *sv = !lp_chess_cp_is(&mv->id[0], '-') ? lp_chess_path_at(&p, &mv->id[0]) : NULL;
             if (sv && sv->n == 2) {
                 for (int s = 0; s < 2; s++) {
-                    const Verts *seat = path_at(&p, &sv->id[s]);
+                    const Verts *seat = lp_chess_path_at(&p, &sv->id[s]);
                     if (seat && seat->n == 3) lp_push(&q, seat->id[0]);
                 }
             }
         }
-        paths_add_ids(pg, q.v, q.n, &p); q.n = 0;
+        lp_chess_paths_add_ids(pg, q.v, q.n, &p); q.n = 0;
     }
 
     lp_idmap *texts = mode >= 1 ? lp_idmap_new() : NULL;
     for (size_t i = begin; i < end; i++) {
         Game *g = &L->g[i];
         if (!g->has_meta) continue;
-        const Verts *mv = path_at(&p, &g->meta);
+        const Verts *mv = lp_chess_path_at(&p, &g->meta);
         if (!mv || mv->n != 10) continue;
         int64_t rcp = lp_tier0_codepoint(T0, &mv->id[1]);
         g->res_cp = rcp > 0 ? (uint32_t)rcp : '*';
-        const Verts *sv = !cp_is(&mv->id[0], '-') ? path_at(&p, &mv->id[0]) : NULL;
+        const Verts *sv = !lp_chess_cp_is(&mv->id[0], '-') ? lp_chess_path_at(&p, &mv->id[0]) : NULL;
         if (sv && sv->n == 2) {
             for (int s = 0; s < 2; s++) {
-                decode_seat_verts(path_at(&p, &sv->id[s]), &g->seat[s]);
+                decode_seat_verts(lp_chess_path_at(&p, &sv->id[s]), &g->seat[s]);
                 if (mode >= 2 && g->seat[s].has_name) lp_idmap_put(texts, &g->seat[s].name, NULL);
                 if (mode >= 1 && g->seat[s].has_elo) lp_idmap_put(texts, &g->seat[s].elo, NULL);
                 if (mode >= 2 && g->seat[s].has_fide) {
-                    const Verts *fv = path_at(&p, &g->seat[s].fide_node);
+                    const Verts *fv = lp_chess_path_at(&p, &g->seat[s].fide_node);
                     if (fv && fv->n == 2) { g->seat[s].fide_node = fv->id[1]; lp_idmap_put(texts, &fv->id[1], NULL); }
                     else g->seat[s].has_fide = 0;
                 }
             }
         }
         if (mode == 0) continue;
-        if (!cp_is(&mv->id[2], '-')) {
+        if (!lp_chess_cp_is(&mv->id[2], '-')) {
             g->date = mv->id[2]; g->has_date = 1;
-            const Verts *dv = mv->said[2] == LP_SAID_TUPLE ? path_at(&p, &mv->id[2]) : NULL;
+            const Verts *dv = mv->said[2] == LP_SAID_TUPLE ? lp_chess_path_at(&p, &mv->id[2]) : NULL;
             if (dv && dv->n == 3) { for (int k = 0; k < 3; k++) lp_idmap_put(texts, &dv->id[k], NULL); }
             else lp_idmap_put(texts, &mv->id[2], NULL);
         }
-        if (!cp_is(&mv->id[3], '-')) { g->event = mv->id[3]; g->has_event = 1; if (mode >= 2) lp_idmap_put(texts, &g->event, NULL); }
-        if (!cp_is(&mv->id[4], '-')) { g->site = mv->id[4]; g->has_site = 1; if (mode >= 2) lp_idmap_put(texts, &g->site, NULL); }
-        if (!cp_is(&mv->id[5], '-')) { g->round = mv->id[5]; g->has_round = 1; if (mode >= 2) lp_idmap_put(texts, &g->round, NULL); }
-        if (!cp_is(&mv->id[6], '-')) { g->eco = mv->id[6]; g->has_eco = 1; if (mode >= 2) lp_idmap_put(texts, &g->eco, NULL); }
-        if (!cp_is(&mv->id[7], '-')) {
+        if (!lp_chess_cp_is(&mv->id[3], '-')) { g->event = mv->id[3]; g->has_event = 1; if (mode >= 2) lp_idmap_put(texts, &g->event, NULL); }
+        if (!lp_chess_cp_is(&mv->id[4], '-')) { g->site = mv->id[4]; g->has_site = 1; if (mode >= 2) lp_idmap_put(texts, &g->site, NULL); }
+        if (!lp_chess_cp_is(&mv->id[5], '-')) { g->round = mv->id[5]; g->has_round = 1; if (mode >= 2) lp_idmap_put(texts, &g->round, NULL); }
+        if (!lp_chess_cp_is(&mv->id[6], '-')) { g->eco = mv->id[6]; g->has_eco = 1; if (mode >= 2) lp_idmap_put(texts, &g->eco, NULL); }
+        if (!lp_chess_cp_is(&mv->id[7], '-')) {
             g->tc = mv->id[7]; g->has_tc = 1;
             if (mode >= 2) {
-                const Verts *tv = mv->said[7] == LP_SAID_TUPLE ? path_at(&p, &mv->id[7]) : NULL;
+                const Verts *tv = mv->said[7] == LP_SAID_TUPLE ? lp_chess_path_at(&p, &mv->id[7]) : NULL;
                 if (tv && tv->n == 2) { lp_idmap_put(texts, &tv->id[0], NULL); lp_idmap_put(texts, &tv->id[1], NULL); }
                 else lp_idmap_put(texts, &mv->id[7], NULL);
             }
         }
-        if (!cp_is(&mv->id[8], '-')) { g->variant = mv->id[8]; g->has_variant = 1; lp_idmap_put(texts, &g->variant, NULL); }
-        if (!cp_is(&mv->id[9], '-')) {
+        if (!lp_chess_cp_is(&mv->id[8], '-')) { g->variant = mv->id[8]; g->has_variant = 1; lp_idmap_put(texts, &g->variant, NULL); }
+        if (!lp_chess_cp_is(&mv->id[9], '-')) {
             g->counters = mv->id[9]; g->has_counters = 1;
-            const Verts *cv = mv->said[9] == LP_SAID_TUPLE ? path_at(&p, &mv->id[9]) : NULL;
+            const Verts *cv = mv->said[9] == LP_SAID_TUPLE ? lp_chess_path_at(&p, &mv->id[9]) : NULL;
             if (cv && cv->n == 2) { lp_idmap_put(texts, &cv->id[0], NULL); lp_idmap_put(texts, &cv->id[1], NULL); }
             else lp_idmap_put(texts, &mv->id[9], NULL);
         }
@@ -315,31 +235,32 @@ static void games_load_range(PGconn *pg, Load *L, size_t begin, size_t end, int 
         if (lp_idmap_count(texts)) reader_prefetch(L->rd, lp_idmap_keys(texts), lp_idmap_count(texts), 512);
         lp_idmap_free(texts);
     }
-    paths_free(&p);
+    lp_chess_paths_free(&p);
     lp_vec_free(&q);
 }
-static void games_load_mode(PGconn *pg, Load *L, int mode){
+void lp_chess_games_load_mode(PGconn *pg, Load *L, int mode){
     for (size_t begin = 0; begin < L->n; begin += RECORD_BATCH) {
         size_t end = begin + RECORD_BATCH < L->n ? begin + RECORD_BATCH : L->n;
         games_load_range(pg, L, begin, end, mode);
     }
 }
-static void games_load(PGconn *pg, Load *L){ games_load_mode(pg, L, 1); }
+static void games_load_mode(PGconn *pg, Load *L, int mode){ lp_chess_games_load_mode(pg, L, mode); }
+static void games_load(PGconn *pg, Load *L){ lp_chess_games_load_mode(pg, L, 1); }
 
-static const char *result_str(const Game *g){
+const char *lp_chess_result_str(const Game *g){
     if (!g->has_meta) return NULL;
     if (g->res_cp == '1') return "1-0";
     if (g->res_cp == '0') return "0-1";
     if (g->res_cp == '=') return "1/2-1/2";
     return "*";
 }
-static char *date_text(Reader *rd, const Game *g){
+char *lp_chess_date_text(Reader *rd, const Game *g){
     if (!g->has_date) return NULL;
     lp_id parts[4];
     size_t n = reader_parts(rd, &g->date, parts, 4);
     if (n == 3) {
         unsigned y = 0, m = 0, d = 0;
-        if (uint_from_reader(rd, &parts[0], &y) && uint_from_reader(rd, &parts[1], &m) && uint_from_reader(rd, &parts[2], &d)) {
+        if (lp_chess_uint_from_reader(rd, &parts[0], &y) && lp_chess_uint_from_reader(rd, &parts[1], &m) && lp_chess_uint_from_reader(rd, &parts[2], &d)) {
             char ys[8], ms[4], ds[4], *out = malloc(16);
             if (y) snprintf(ys, sizeof ys, "%04u", y); else memcpy(ys, "????", 5);
             if (m) snprintf(ms, sizeof ms, "%02u", m); else memcpy(ms, "??", 3);
@@ -350,13 +271,13 @@ static char *date_text(Reader *rd, const Game *g){
     }
     return reader_text(rd, &g->date, 64);
 }
-static char *tc_text(Reader *rd, const Game *g){
+char *lp_chess_tc_text(Reader *rd, const Game *g){
     if (!g->has_tc) return NULL;
     lp_id parts[3];
     size_t n = reader_parts(rd, &g->tc, parts, 3);
     if (n == 2) {
         unsigned base = 0, inc = 0;
-        if (uint_from_reader(rd, &parts[0], &base) && uint_from_reader(rd, &parts[1], &inc)) {
+        if (lp_chess_uint_from_reader(rd, &parts[0], &base) && lp_chess_uint_from_reader(rd, &parts[1], &inc)) {
             char *out = malloc(32);
             snprintf(out, 32, "%u+%u", base, inc);
             return out;
@@ -364,288 +285,14 @@ static char *tc_text(Reader *rd, const Game *g){
     }
     return reader_text(rd, &g->tc, 64);
 }
-static void emit_str(lp_buf *o, const char *s){ lp_json_cstr(o, s); }
-static void emit_opt_id(lp_buf *o, Reader *rd, const char *key, const lp_id *id, int has){
+void lp_chess_emit_str(lp_buf *o, const char *s){ lp_json_cstr(o, s); }
+void lp_chess_emit_opt_id(lp_buf *o, Reader *rd, const char *key, const lp_id *id, int has){
     char *t = has ? reader_text(rd, id, 512) : NULL;
     lp_buf_fmt(o, ",\"%s\":", key);
-    emit_str(o, t);
+    lp_chess_emit_str(o, t);
     free(t);
 }
 
-/* ---- board position decoding and trajectory replay ---- */
-typedef struct { char san[16], uci[8], fen[LP_CHESS_FEN + 24]; lp_id position; int white_moved; } Ply;
-typedef struct { Ply *p; size_t n; char start[LP_CHESS_FEN + 24]; int complete, custom_start; } Replay;
-
-static void uci_of(const Bd *b, const Mv *m, int c960, char *out){
-    Bd tmp = *b;
-    tmp.c960 = (uint8_t)(c960 != 0);
-    lp_chess_move_uci(m, &tmp, out);
-}
-static void fen_full(const Bd *b, int half, int full, char *out){
-    size_t n = lp_chess_fen_of(b, out);
-    snprintf(out + n, LP_CHESS_FEN + 24 - n, " %d %d", half, full);
-}
-
-/* Decode non-standard start board P0 from either flat [ps_0..ps_{k-1}, side, castling, ep, ...]
- * or legacy 4-child [board, side, castling, ep, ...] DAG node.
- * NOTE: paths_add_ids reallocates p->v, so copy IDs out before adding new paths and re-resolve Verts* afterward. */
-static int decode_position_db(PGconn *pg, Reader *rd, const lp_id *pos_id, const LpChessLaw *law, Bd *b){
-    Paths p; paths_init(&p);
-    paths_add_ids(pg, pos_id, 1, &p);
-    const Verts *k = path_at(&p, pos_id);
-    if (!k || k->n < 4 || k->n > 70) { paths_free(&p); return 0; }
-    size_t k_n = k->n;
-    lp_id k_ids[70]; memcpy(k_ids, k->id, sizeof(lp_id) * k_n);
-    size_t si = k_n; int64_t side = -1;
-    for (size_t i = 1; i + 2 < k_n; i++) {
-        int64_t cp = lp_tier0_codepoint(T0, &k_ids[i]);
-        if (cp == 'w' || cp == 'b') { si = i; side = cp; break; }
-    }
-    if (si == k_n || si + 3 > k_n || k_n > si + 6) { paths_free(&p); return 0; }
-
-    lp_id *ps_ids = NULL; size_t ps_n = 0;
-    if (si == 1) {
-        lp_id lvl1[3] = { k_ids[0], k_ids[2], k_ids[3] };
-        paths_add_ids(pg, lvl1, 3, &p);
-        const Verts *b0 = path_at(&p, &k_ids[0]);
-        if (!b0 || b0->n < 2) { paths_free(&p); return 0; }
-        /* Legacy 4-child board node vs flat single-piece position */
-        if (b0->n == 2 && lp_tier0_codepoint(T0, &b0->id[0]) >= 0) {
-            ps_n = 1;
-            ps_ids = malloc(sizeof(lp_id));
-            if (!ps_ids) { paths_free(&p); return 0; }
-            ps_ids[0] = k_ids[0];
-        } else {
-            ps_n = b0->n;
-            ps_ids = malloc(sizeof(lp_id) * ps_n);
-            if (!ps_ids) { paths_free(&p); return 0; }
-            memcpy(ps_ids, b0->id, sizeof(lp_id) * ps_n);
-            paths_add_ids(pg, ps_ids, ps_n, &p);
-        }
-    } else {
-        ps_n = si;
-        ps_ids = malloc(sizeof(lp_id) * ps_n);
-        if (!ps_ids) { paths_free(&p); return 0; }
-        memcpy(ps_ids, k_ids, sizeof(lp_id) * ps_n);
-        lp_id tail[2] = { k_ids[si + 1], k_ids[si + 2] };
-        paths_add_ids(pg, ps_ids, ps_n, &p);
-        paths_add_ids(pg, tail, 2, &p);
-    }
-
-    lp_vec(lp_id) sqs = { 0 };
-    for (size_t i = 0; i < ps_n; i++) {
-        const Verts *two = path_at(&p, &ps_ids[i]);
-        if (!two || two->n != 2) { lp_vec_free(&sqs); free(ps_ids); paths_free(&p); return 0; }
-        lp_push(&sqs, two->id[1]);
-    }
-    paths_add_ids(pg, sqs.v, sqs.n, &p);
-    lp_vec_free(&sqs);
-
-    const Verts *cm = path_at(&p, &k_ids[si + 1]), *epv = path_at(&p, &k_ids[si + 2]);
-    if (!cm || cm->n != 2) { free(ps_ids); paths_free(&p); return 0; }
-
-    memset(b, 0, sizeof *b);
-    b->side = side == 'b';
-    b->ep = -1;
-    b->law = law;
-    b->c960 = (uint8_t)(law && law->c960);
-    for (size_t i = 0; i < ps_n; i++) {
-        const Verts *two = path_at(&p, &ps_ids[i]);
-        const Verts *sq = two ? path_at(&p, &two->id[1]) : NULL;
-        if (!two || !sq || sq->n != 2) { free(ps_ids); paths_free(&p); return 0; }
-        int64_t pc = lp_tier0_codepoint(T0, &two->id[0]);
-        int64_t fch = lp_tier0_codepoint(T0, &sq->id[0]), rch = lp_tier0_codepoint(T0, &sq->id[1]);
-        const char *w = pc > 0 && pc < 128 && pc != '.' ? strchr(PIECES, toupper((int)pc)) : NULL;
-        if (!w || fch < 'a' || fch > 'h' || rch < '1' || rch > '8') { free(ps_ids); paths_free(&p); return 0; }
-        b->sq[(rch - '1') * 8 + (fch - 'a')] = (int8_t)((w - PIECES) * (isupper((int)pc) ? 1 : -1));
-    }
-    free(ps_ids);
-    for (int c = 0; c < 2; c++) {
-        unsigned m = 0;
-        if (!uint_from_reader(rd, &cm->id[c], &m)) { paths_free(&p); return 0; }
-        int ks = king_sq(b, c);
-        for (int f = 0; f < 8; f++) if ((m & (0x80u >> f)) && !(ks >= 0 && (ks & 7) == f)) b->rights[c] |= (uint8_t)(1u << f);
-    }
-    if (epv && epv->n == 2) {
-        int64_t ef = lp_tier0_codepoint(T0, &epv->id[0]), er = lp_tier0_codepoint(T0, &epv->id[1]);
-        if (ef >= 'a' && ef <= 'h' && er >= '1' && er <= '8') b->ep = (int8_t)((ef - 'a') + 8 * (er - '1'));
-    }
-    for (size_t i = si + 3; i < k_n; i++) {
-        char *xt = reader_text(rd, &k_ids[i], 128);
-        if (!xt || !*xt) { free(xt); paths_free(&p); return 0; }
-        size_t xl = strlen(xt);
-        if (xt[0] == '+') {
-            unsigned wc = 0, bc = 0;
-            if (sscanf(xt, "+%u+%u", &wc, &bc) != 2 || wc >= 256 || bc >= 256) { free(xt); paths_free(&p); return 0; }
-            b->checks[0] = (uint8_t)wc; b->checks[1] = (uint8_t)bc;
-        } else if (strspn(xt, "QRBNPqrbnp") == xl) {
-            for (size_t j = 0; j < xl; j++) {
-                int kind = (int)(strchr(PIECES, toupper((unsigned char)xt[j])) - PIECES);
-                b->hand[islower((unsigned char)xt[j]) ? 1 : 0][kind]++;
-            }
-        } else {
-            if (xl % 2) { free(xt); paths_free(&p); return 0; }
-            for (size_t j = 0; j < xl; j += 2) {
-                if (xt[j] < 'a' || xt[j] > 'h' || xt[j + 1] < '1' || xt[j + 1] > '8') { free(xt); paths_free(&p); return 0; }
-                b->promoted |= (uint64_t)1 << ((xt[j] - 'a') + 8 * (xt[j + 1] - '1'));
-            }
-        }
-        free(xt);
-    }
-    paths_free(&p);
-    return 1;
-}
-
-/* Distinguish a multi-position line [P0, P1, ..., Pn] from a 0-ply single position P0 = [board, 'w'|'b', castling, ep]. */
-static const Verts *line_verts(const Paths *p, const Game *g){
-    const Verts *v = path_at(p, &g->line);
-    if (!v || v->n < 2) return NULL;
-    for (size_t i = 0; i < v->n; i++) if (v->said[i] != 0 || is_cp(&v->id[i])) return NULL;
-    return v;
-}
-
-static void game_replay(PGconn *pg, const Load *L, const Paths *lines, const Game *g, Replay *r){
-    memset(r, 0, sizeof *r);
-    if (!g->has_line) return;
-    char *variant = g->has_variant ? reader_text(L->rd, &g->variant, 64) : NULL;
-    const LpChessLaw *law = lp_chess_law_named(variant, variant ? strlen(variant) : 0);
-    free(variant);
-    if (!law) return;
-
-    const Verts *lv = line_verts(lines, g);
-    const lp_id *P0 = lv ? &lv->id[0] : &g->line;
-    Bd b, std_b;
-    board_law_start(&std_b, law);
-    lp_id std_id;
-    id_position(&std_b, &std_id);
-
-    int half = 0, full = 1;
-    if (g->has_counters && g->replays) {
-        lp_id cp[3];
-        if (reader_parts(L->rd, &g->counters, cp, 3) == 2) {
-            unsigned hv = 0, fv = 1;
-            if (uint_from_reader(L->rd, &cp[0], &hv)) half = (int)hv;
-            if (uint_from_reader(L->rd, &cp[1], &fv) && fv >= 1) full = (int)fv;
-        }
-    }
-
-    if (lp_id_eq(&std_id, P0)) {
-        b = std_b;
-        r->custom_start = (half != 0 || full != 1);
-    } else {
-        if (!decode_position_db(pg, L->rd, P0, law, &b)) return;
-        r->custom_start = 1;
-    }
-
-    int c960 = law->c960;
-    fen_full(&b, half, full, r->start);
-    size_t moves = lv ? lv->n - 1 : 0;
-    r->p = calloc(moves ? moves : 1, sizeof(Ply));
-    for (size_t i = 0; i < moves; i++) {
-        const lp_id *next = &lv->id[i + 1];
-        Mv all[LP_CHESS_MOVES]; int na = 0;
-        int k = lp_chess_find_transition(&b, next, all, &na);
-        if (k < 0) return;
-        Ply *p = &r->p[r->n];
-        p->white_moved = !b.side;
-        san_of(&b, &all[k], all, na, 1, p->san);
-        uci_of(&b, &all[k], c960, p->uci);
-        int zero = !all[k].castle && !all[k].drop && (b.sq[all[k].to] || all[k].ep || abs(b.sq[all[k].from]) == PAWN);
-        make(&b, &all[k]);
-        half = zero ? 0 : half + 1;
-        if (!b.side) full++;
-        fen_full(&b, half, full, p->fen);
-        p->position = *next;
-        r->n++;
-    }
-    r->complete = (r->n == moves);
-}
-
-static void emit_movetext(lp_buf *o, const Replay *r, const char *result){
-    lp_buf s = { 0 };
-    int full = 1, black_first = 0;
-    { const char *f = r->start; for (int k = 0; k < 5 && f; k++) { f = strchr(f, ' '); if (f) f++; } if (f) full = atoi(f); if (full < 1) full = 1;
-      const char *side = strchr(r->start, ' '); black_first = side && side[1] == 'b'; }
-    for (size_t i = 0; i < r->n; i++) {
-        if (r->p[i].white_moved) lp_buf_fmt(&s, "%s%d. ", i ? " " : "", full);
-        else if (i == 0 && black_first) lp_buf_fmt(&s, "%d... ", full);
-        else lp_buf_byte(&s, ' ');
-        lp_buf_cstr(&s, r->p[i].san);
-        if (!r->p[i].white_moved) full++;
-    }
-    if (result && *result) lp_buf_fmt(&s, "%s%s", s.n ? " " : "", result);
-    lp_buf_byte(&s, 0);
-    emit_str(o, (const char *)s.b);
-    lp_buf_free(&s);
-}
-
-static void lines_read(PGconn *pg, const Load *L, const size_t *page, size_t n, Paths *p){
-    lp_vec(lp_id) want = { 0 };
-    for (size_t i = 0; i < n; i++) if (L->g[page[i]].has_line) lp_push(&want, L->g[page[i]].line);
-    paths_read(pg, want.v, want.n, p);
-    lp_vec_free(&want);
-}
-
-/* Format integer deciseconds from G's clocks vector back to PGN [%clk H:MM:SS(.d)] strings. */
-static char *format_ds_clock(unsigned ds){
-    unsigned secs = ds / 10u, tenths = ds % 10u;
-    unsigned h = secs / 3600u, m = (secs % 3600u) / 60u, s = secs % 60u;
-    char *out = malloc(32);
-    if (tenths) snprintf(out, 32, "%u:%02u:%02u.%u", h, m, s, tenths);
-    else snprintf(out, 32, "%u:%02u:%02u", h, m, s);
-    return out;
-}
-static void clocks_read(PGconn *pg, Reader *rd, const Game *g, char **out, size_t nply){
-    if (!g->has_clocks || !nply) return;
-    if (nply == 1) {
-        unsigned ds = 0;
-        if (!cp_is(&g->clocks, '-') && uint_from_reader(rd, &g->clocks, &ds)) out[0] = format_ds_clock(ds);
-        return;
-    }
-    Paths cp; paths_read(pg, &g->clocks, 1, &cp);
-    const Verts *cv = path_at(&cp, &g->clocks);
-    if (cv && cv->n == nply) {
-        lp_idmap *want = lp_idmap_new();
-        for (size_t i = 0; i < nply; i++) if (!cp_is(&cv->id[i], '-')) lp_idmap_put(want, &cv->id[i], NULL);
-        if (lp_idmap_count(want)) reader_prefetch(rd, lp_idmap_keys(want), lp_idmap_count(want), 32);
-        lp_idmap_free(want);
-        for (size_t i = 0; i < nply; i++) {
-            unsigned ds = 0;
-            if (!cp_is(&cv->id[i], '-') && uint_from_reader(rd, &cv->id[i], &ds)) out[i] = format_ds_clock(ds);
-        }
-    }
-    paths_free(&cp);
-}
-
-static void emit_row(lp_buf *o, PGconn *pg, const Load *L, const Paths *lines, const Game *g, int player){
-    char hex[33]; api_hex_id(&g->rec, hex); lp_buf_fmt(o, "{\"id\":\"%s\",\"line\":", hex);
-    if (g->has_line) { api_hex_id(&g->line, hex); lp_buf_fmt(o, "\"%s\"", hex); } else lp_buf_cstr(o, "null");
-    emit_opt_id(o, L->rd, "white", &g->seat[0].name, g->seat[0].has_name);
-    emit_opt_id(o, L->rd, "black", &g->seat[1].name, g->seat[1].has_name);
-    const char *result = result_str(g);
-    lp_buf_cstr(o, ",\"result\":"); emit_str(o, result);
-    char *dt = date_text(L->rd, g); lp_buf_cstr(o, ",\"date\":"); emit_str(o, dt); free(dt);
-    emit_opt_id(o, L->rd, "event", &g->event, g->has_event);
-    emit_opt_id(o, L->rd, "eco", &g->eco, g->has_eco);
-    if (player) {
-        int w = g->side == 0;
-        const SeatInfo *opp = &g->seat[w ? 1 : 0];
-        char *opp_name = opp->has_name ? reader_text(L->rd, &opp->name, 512) : NULL;
-        lp_buf_fmt(o, ",\"as_white\":%s,\"opponent\":", w ? "true" : "false"); emit_str(o, opp_name); free(opp_name);
-        int outcome = -1;
-        if (g->res_cp == '=') outcome = 1;
-        else if (g->res_cp == '1') outcome = w ? 2 : 0;
-        else if (g->res_cp == '0') outcome = w ? 0 : 2;
-        if (outcome >= 0) lp_buf_fmt(o, ",\"outcome\":%d", outcome); else lp_buf_cstr(o, ",\"outcome\":null");
-    }
-    lp_buf_cstr(o, ",\"movetext\":");
-    if (g->replays) {
-        Replay r; game_replay(pg, L, lines, g, &r);
-        if (r.complete) emit_movetext(o, &r, result); else lp_buf_cstr(o, "null");
-        free(r.p);
-    } else lp_buf_cstr(o, "null");
-    lp_buf_byte(o, '}');
-}
 
 static const Load *SORT_L; static char **SORT_DATE;
 static int newest_first(const void *a, const void *b){
@@ -661,17 +308,19 @@ static int newest_first(const void *a, const void *b){
 static size_t *ordered(const Load *L){
     size_t *idx = malloc(sizeof(size_t) * (L->n ? L->n : 1));
     char **date = calloc(L->n ? L->n : 1, sizeof(char *));
-    for (size_t i = 0; i < L->n; i++) { idx[i] = i; date[i] = date_text(L->rd, &L->g[i]); }
+    for (size_t i = 0; i < L->n; i++) { idx[i] = i; date[i] = lp_chess_date_text(L->rd, &L->g[i]); }
     SORT_L = L; SORT_DATE = date; lp_sort(idx, L->n, sizeof(size_t), newest_first);
     for (size_t i = 0; i < L->n; i++) free(date[i]);
     free(date);
     return idx;
 }
-static void load_free(Load *L){ free(L->g); if (L->rd) reader_free(L->rd); memset(L, 0, sizeof *L); }
-static Game *game_add(Load *L, const lp_id *rec){
+void lp_chess_load_free(Load *L){ free(L->g); if (L->rd) reader_free(L->rd); memset(L, 0, sizeof *L); }
+Game *lp_chess_game_add(Load *L, const lp_id *rec){
     if (L->n == L->cap) { L->cap = L->cap ? L->cap * 2 : 256; L->g = realloc(L->g, sizeof(Game) * L->cap); }
     Game *g = &L->g[L->n++]; memset(g, 0, sizeof *g); g->rec = *rec; g->side = -1; return g;
 }
+static void load_free(Load *L){ lp_chess_load_free(L); }
+static Game *game_add(Load *L, const lp_id *rec){ return lp_chess_game_add(L, rec); }
 static void emit_page(lp_buf *o, PGconn *pg, const Load *L, const size_t *idx, int offset, int limit, int player){
     size_t from = (size_t)offset < L->n ? (size_t)offset : L->n;
     size_t to = from + (size_t)limit < L->n ? from + (size_t)limit : L->n;
@@ -687,16 +336,16 @@ static void emit_page(lp_buf *o, PGconn *pg, const Load *L, const size_t *idx, i
         if (lp_idmap_count(pt)) reader_prefetch(L->rd, lp_idmap_keys(pt), lp_idmap_count(pt), 512);
         lp_idmap_free(pt);
     }
-    Paths lines; lines_read(pg, L, idx + from, to - from, &lines);
+    Paths lines; lp_chess_lines_read(pg, L, idx + from, to - from, &lines);
     lp_buf_byte(o, '[');
-    for (size_t i = from; i < to; i++) { if (i > from) lp_buf_byte(o, ','); emit_row(o, pg, L, &lines, &L->g[idx[i]], player); }
+    for (size_t i = from; i < to; i++) { if (i > from) lp_buf_byte(o, ','); lp_chess_emit_row(o, pg, L, &lines, &L->g[idx[i]], player); }
     lp_buf_byte(o, ']');
-    paths_free(&lines);
+    lp_chess_paths_free(&lines);
 }
 
 /* Per-part claim holders through laplace_holders(_with_standings): kinds=1 selects LP_KIND_CLAIM rows;
  * required (optional, 1 ID) intersects in GIN when endpoint==0; endpoint=1 first vertex, 2 last, 0 any. */
-static Hold *holds_claims_req(PGconn *pg, const lp_id *keys, int nkeys, const lp_id *required, int64_t cap,
+Hold *lp_chess_holds_claims_req(PGconn *pg, const lp_id *keys, int nkeys, const lp_id *required, int64_t cap,
                               int16_t endpoint, int standing, int *hub, int *nout){
     *nout = 0;
     if (hub && nkeys > 0) memset(hub, 0, sizeof(int) * 2 * (size_t)nkeys);
@@ -751,16 +400,16 @@ static Hold *holds_claims_req(PGconn *pg, const lp_id *keys, int nkeys, const lp
 typedef void (*RecordBatchFn)(PGconn *pg, const lp_id *recs, size_t n, int64_t order_base, void *ctx);
 static void flush_record_batch(PGconn *pg, Ids *held_batch, lp_idmap *rec_once, int64_t *order, RecordBatchFn fn, void *ctx){
     if (!held_batch->n) return;
-    Paths hp; paths_read(pg, held_batch->v, held_batch->n, &hp);
+    Paths hp; lp_chess_paths_read(pg, held_batch->v, held_batch->n, &hp);
     Ids unwrapped = { 0 };
     for (size_t i = 0; i < held_batch->n; i++) {
-        const Verts *v = path_at(&hp, &held_batch->v[i]); int claims = 0;
+        const Verts *v = lp_chess_path_at(&hp, &held_batch->v[i]); int claims = 0;
         if (v) for (size_t k = 1; k < v->n; k++) claims |= v->said[k] == LP_SAID_CLAIM;
         const lp_id *rid = claims ? &v->id[0] : &held_batch->v[i];
         bool fresh; lp_idmap_put(rec_once, rid, &fresh);
         if (fresh) lp_push(&unwrapped, *rid);
     }
-    paths_free(&hp);
+    lp_chess_paths_free(&hp);
     held_batch->n = 0;
     if (unwrapped.n) {
         fn(pg, unwrapped.v, unwrapped.n, *order, ctx);
@@ -781,9 +430,9 @@ static void walk_trunks_stream(PGconn *pg, const lp_id *trunks, size_t ntrunks, 
         Ids next = { 0 };
         for (size_t off = 0; off < level.n; off += RECORD_BATCH) {
             size_t chunk = level.n - off < RECORD_BATCH ? level.n - off : RECORD_BATCH;
-            Paths lp; paths_read(pg, level.v + off, chunk, &lp);
+            Paths lp; lp_chess_paths_read(pg, level.v + off, chunk, &lp);
             for (size_t i = 0; i < chunk; i++) {
-                const Verts *v = path_at(&lp, &level.v[off + i]); if (!v) continue;
+                const Verts *v = lp_chess_path_at(&lp, &level.v[off + i]); if (!v) continue;
                 for (size_t k = 0; k < v->n; k++) {
                     if (v->said[k] != LP_SAID_RECORD && v->said[k] != LP_SAID_HOLDS && v->said[k] != 0) continue;
                     bool fresh; lp_idmap_put(seen, &v->id[k], &fresh); if (!fresh) continue;
@@ -795,7 +444,7 @@ static void walk_trunks_stream(PGconn *pg, const lp_id *trunks, size_t ntrunks, 
                     }
                 }
             }
-            paths_free(&lp);
+            lp_chess_paths_free(&lp);
         }
         lp_vec_free(&level); level = next;
     }
@@ -814,468 +463,7 @@ static void walk_trunks_records(PGconn *pg, const lp_id *trunks, size_t ntrunks,
     walk_trunks_stream(pg, trunks, ntrunks, collect_records_batch, L);
 }
 
-/* ---- FIDE identity resolution, profile loading & alias unification ---- */
-typedef enum { ALIAS_FIDE = 0, ALIAS_CHESSCOM = 1, ALIAS_LICHESS = 2 } AliasKind;
-typedef struct {
-    lp_id name_id;
-    char *name;
-    AliasKind kind;
-    long games;
-    double rating;
-    int64_t matches;
-    uint8_t stood;
-} FideAlias;
-typedef struct {
-    int valid;
-    lp_id fnode;
-    char id[32];
-    char *name;
-    const char *title;
-    char *federation;
-    const char *sex;
-    const char *flag;
-    int has_birth_year, birth_year;
-    int has_standard, standard;
-    int has_rapid, rapid;
-    int has_blitz, blitz;
-    lp_vec(FideAlias) aliases;
-} FideProfile;
-typedef struct {
-    uint8_t has_fide;
-    lp_id fnode;
-    lp_id digits_id;
-    char digits[32];
-    const char *title;
-} FideLink;
-typedef struct {
-    uint8_t has, stood;
-    double rating;
-    int64_t matches;
-    lp_id val;
-    int rank;
-} FideBest;
 
-static const char *alias_kind_str(AliasKind k){
-    if (k == ALIAS_CHESSCOM) return "chesscom";
-    if (k == ALIAS_LICHESS) return "lichess";
-    return "fide";
-}
-static int standing_better(uint8_t sn, double rn, int64_t mn, int rank_n, const FideBest *cur){
-    if (!cur->has) return 1;
-    if (sn != cur->stood) return sn > cur->stood;
-    if (sn) {
-        if (rn != cur->rating) return rn > cur->rating;
-        if (mn != cur->matches) return mn > cur->matches;
-    }
-    if (rank_n != cur->rank) return rank_n < cur->rank;
-    return 0;
-}
-static void fide_best_update(FideBest *cur, const Hold *h, const lp_id *val, int rank){
-    if (standing_better(h->stood, h->r.rating, h->matches, rank, cur)) {
-        cur->has = 1;
-        cur->stood = h->stood;
-        cur->rating = h->r.rating;
-        cur->matches = h->matches;
-        cur->val = *val;
-        cur->rank = rank;
-    }
-}
-static void fide_profile_free(FideProfile *p){
-    free(p->name);
-    free(p->federation);
-    for (size_t i = 0; i < p->aliases.n; i++) free(p->aliases.v[i].name);
-    lp_vec_free(&p->aliases);
-    memset(p, 0, sizeof *p);
-}
-static int alias_cmp(const void *a, const void *b){
-    const FideAlias *x = (const FideAlias *)a, *y = (const FideAlias *)b;
-    if (x->games != y->games) return x->games > y->games ? -1 : 1;
-    if (x->kind != y->kind) return x->kind < y->kind ? -1 : 1;
-    const char *nx = x->name ? x->name : "", *ny = y->name ? y->name : "";
-    return strcmp(nx, ny);
-}
-
-static int ascii_lower_copy(const char *s, size_t len, char *out){
-    int changed = 0;
-    for (size_t i = 0; i < len; i++) {
-        unsigned char c = (unsigned char)s[i];
-        if (c >= 'A' && c <= 'Z') { out[i] = (char)(c + 32); changed = 1; }
-        else out[i] = (char)c;
-    }
-    out[len] = '\0';
-    return changed;
-}
-static int ascii_has_upper(const char *s){
-    for (; s && *s; s++) if (*s >= 'A' && *s <= 'Z') return 1;
-    return 0;
-}
-static int ascii_ieq(const char *a, const char *b){
-    if (!a || !b) return 0;
-    while (*a && *b) {
-        unsigned char ca = (unsigned char)*a++, cb = (unsigned char)*b++;
-        if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca + 32);
-        if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb + 32);
-        if (ca != cb) return 0;
-    }
-    return *a == '\0' && *b == '\0';
-}
-typedef lp_vec(lp_id) ChessIdVec;
-static void collect_case_variant_handles(PGconn *pg, const char *probe, ChessIdVec *out){
-    if (!pg || !probe || !*probe) return;
-    Args args = { 0 };
-    arg_text(&args, probe);
-    arg_i32(&args, 16);
-    arg_i32(&args, 0);
-    char err[128];
-    PGresult *res = db_call_try(pg, LP_SQL_CHESS_PLAYERS, &args, err, sizeof err);
-    args_free(&args);
-    if (!res) return;
-    if (PQresultStatus(res) == PGRES_TUPLES_OK && PQntuples(res) == 1 && !PQgetisnull(res, 0, 0)) {
-        const char *js = PQgetvalue(res, 0, 0);
-        size_t jlen = (size_t)PQgetlength(res, 0, 0);
-        lp_json *j = lp_json_parse(js, jlen);
-        if (j && lp_json_kind(j, LP_JSON_ROOT) == LP_JSON_OBJECT) {
-            uint32_t arr = lp_json_get(j, LP_JSON_ROOT, "players");
-            uint32_t np = lp_json_count(j, arr);
-            for (uint32_t i = 0; i < np; i++) {
-                uint32_t item = lp_json_item(j, arr, i);
-                const char *pname = lp_json_get_str(j, item, "name", NULL);
-                if (pname && ascii_ieq(pname, probe)) {
-                    lp_id pid;
-                    if (lp_text_id(TX, pname, strlen(pname), &pid)) lp_push(out, pid);
-                }
-            }
-        }
-        if (j) lp_json_free(j);
-    }
-    PQclear(res);
-}
-
-/* Resolve each name in names[0..nnames-1] to a UNIQUE FIDE node ["FIDE", digits] via attested
- * 3-part identity claims ("FIDE registered player name", "Chess.com username", "Lichess username").
- * Names shared by >1 distinct FIDE node remain unlinked (has_fide = 0; never fabricated merges). */
-static void resolve_fide_links(PGconn *pg, Reader *rd, const lp_id *names, size_t nnames, int load_titles, FideLink *out){
-    memset(out, 0, sizeof(FideLink) * (nnames ? nnames : 1));
-    if (!nnames) return;
-    const lp_id rels[3] = { T_FIDE_NAME, T_CHESSCOM_USER, T_LICHESS_USER };
-    typedef struct { int src; lp_id fnode; } CandHit;
-    lp_vec(CandHit) hits = { 0 };
-    lp_vec(lp_id) cand_fnodes = { 0 };
-    lp_idmap *cand_seen = lp_idmap_new();
-
-    lp_vec(lp_id) online_names = { 0 };
-    lp_vec(int) online_src = { 0 };
-    if (rd) reader_prefetch(rd, names, nnames, 128);
-    for (size_t i = 0; i < nnames; i++) {
-        lp_push(&online_names, names[i]);
-        lp_push(&online_src, (int)i);
-        if (rd) {
-            char *tx = reader_text(rd, &names[i], 0);
-            if (tx) {
-                size_t tl = strlen(tx);
-                if (tl > 0) {
-                    char *low=lp_alloc(tl+1);
-                    lp_id low_id;
-                    if (ascii_lower_copy(tx, tl, low) &&
-                        lp_text_id(TX, low, tl, &low_id) &&
-                        !lp_id_eq(&low_id, &names[i])) {
-                        lp_push(&online_names, low_id);
-                        lp_push(&online_src, (int)i);
-                    }
-                    lp_free(low);
-                }
-                free(tx);
-            }
-        }
-    }
-
-    for (int r = 0; r < 3; r++) {
-        const lp_id *qnames = (r == 0) ? names : online_names.v;
-        size_t qn = (r == 0) ? nnames : online_names.n;
-        int nh = 0;
-        Hold *h = holds_claims_req(pg, qnames, (int)qn, &rels[r], -1, 0, 0, NULL, &nh);
-        for (int k = 0; k < nh; k++) {
-            if (!h[k].claim || h[k].src < 0 || (size_t)h[k].src >= qn) continue;
-            Verts v = verts_of(h[k].path, (size_t)h[k].path_len);
-            if (v.n == 3 && (v.said[0] == 0 || v.said[0] == LP_SAID_TUPLE) && v.said[1] == 0 && v.said[2] == 0
-                && lp_id_eq(&v.id[1], &rels[r]) && lp_id_eq(&v.id[2], &qnames[h[k].src])) {
-                int orig_src = (r == 0) ? h[k].src : online_src.v[h[k].src];
-                lp_push(&hits, ((CandHit){ orig_src, v.id[0] }));
-                bool fr; lp_idmap_put(cand_seen, &v.id[0], &fr);
-                if (fr) lp_push(&cand_fnodes, v.id[0]);
-            }
-            verts_free(&v);
-        }
-        holds_free(h, nh);
-    }
-    lp_vec_free(&online_names);
-    lp_vec_free(&online_src);
-    lp_idmap_free(cand_seen);
-    if (!cand_fnodes.n) { lp_vec_free(&hits); lp_vec_free(&cand_fnodes); return; }
-
-    Paths fp; paths_read(pg, cand_fnodes.v, cand_fnodes.n, &fp);
-    lp_idmap *valid_fn = lp_idmap_sized(sizeof(lp_id)); /* fnode -> digits_id */
-    lp_vec(lp_id) digit_ids = { 0 };
-    for (size_t i = 0; i < cand_fnodes.n; i++) {
-        const Verts *fv = path_at(&fp, &cand_fnodes.v[i]);
-        if (fv && fv->n == 2 && lp_id_eq(&fv->id[0], &T_FIDE)) {
-            bool fr; size_t at = lp_idmap_put(valid_fn, &cand_fnodes.v[i], &fr);
-            if (fr) {
-                *(lp_id *)lp_idmap_at(valid_fn, at) = fv->id[1];
-                lp_push(&digit_ids, fv->id[1]);
-            }
-        }
-    }
-    paths_free(&fp);
-    lp_vec_free(&cand_fnodes);
-
-    if (digit_ids.n) reader_prefetch(rd, digit_ids.v, digit_ids.n, 32);
-    lp_vec_free(&digit_ids);
-
-    uint8_t *state = calloc(nnames, 1); /* 0 none, 1 unique, 2 ambiguous */
-    for (size_t i = 0; i < hits.n; i++) {
-        int s = hits.v[i].src;
-        if (state[s] == 2) continue;
-        int64_t at = lp_idmap_find(valid_fn, &hits.v[i].fnode);
-        if (at < 0) continue;
-        lp_id did = *(const lp_id *)lp_idmap_at(valid_fn, (size_t)at);
-        char *dt = reader_text(rd, &did, 32);
-        unsigned num = 0;
-        int ok = parse_uint_str(dt, &num) && num > 0;
-        if (ok) {
-            if (state[s] == 0) {
-                state[s] = 1;
-                out[s].has_fide = 1;
-                out[s].fnode = hits.v[i].fnode;
-                out[s].digits_id = did;
-                snprintf(out[s].digits, sizeof out[s].digits, "%s", dt);
-            } else if (!lp_id_eq(&out[s].fnode, &hits.v[i].fnode)) {
-                state[s] = 2;
-                out[s].has_fide = 0;
-                out[s].digits[0] = 0;
-            }
-        }
-        free(dt);
-    }
-    free(state);
-    lp_idmap_free(valid_fn);
-    lp_vec_free(&hits);
-
-    if (load_titles) {
-        lp_vec(lp_id) u_fnodes = { 0 };
-        lp_idmap *u_map = lp_idmap_sized(sizeof(int));
-        for (size_t i = 0; i < nnames; i++) {
-            if (!out[i].has_fide) continue;
-            bool fr; size_t at = lp_idmap_put(u_map, &out[i].fnode, &fr);
-            if (fr) {
-                *(int *)lp_idmap_at(u_map, at) = (int)u_fnodes.n;
-                lp_push(&u_fnodes, out[i].fnode);
-            }
-        }
-        if (u_fnodes.n) {
-            FideBest *best_title = calloc(u_fnodes.n, sizeof(FideBest));
-            int nh = 0;
-            Hold *h = holds_claims_req(pg, u_fnodes.v, (int)u_fnodes.n, NULL, -1, 1, 1, NULL, &nh);
-            for (int k = 0; k < nh; k++) {
-                if (!h[k].claim || h[k].src < 0 || (size_t)h[k].src >= u_fnodes.n) continue;
-                Verts v = verts_of(h[k].path, (size_t)h[k].path_len);
-                if (v.n == 2 && (v.said[0] == 0 || v.said[0] == LP_SAID_TUPLE) && v.said[1] == 0
-                    && lp_id_eq(&v.id[0], &u_fnodes.v[h[k].src])) {
-                    int ti = fide_title_index(&v.id[1]);
-                    if (ti >= 0) fide_best_update(&best_title[h[k].src], &h[k], &v.id[1], ti);
-                }
-                verts_free(&v);
-            }
-            holds_free(h, nh);
-            for (size_t i = 0; i < nnames; i++) {
-                if (!out[i].has_fide) continue;
-                int64_t at = lp_idmap_find(u_map, &out[i].fnode);
-                if (at >= 0) {
-                    int ui = *(const int *)lp_idmap_at(u_map, (size_t)at);
-                    if (best_title[ui].has) out[i].title = FIDE_TITLES[best_title[ui].rank];
-                }
-            }
-            free(best_title);
-        }
-        lp_idmap_free(u_map);
-        lp_vec_free(&u_fnodes);
-    }
-}
-
-/* Load full FIDE profile attributes and all attested aliases/handles for a verified fnode = ["FIDE", digits]. */
-static int load_fide_profile(PGconn *pg, Reader *rd, const lp_id *fnode, const char *fide_digits, FideProfile *prof){
-    memset(prof, 0, sizeof *prof);
-    int nh = 0;
-    Hold *h = holds_claims_req(pg, fnode, 1, NULL, -1, 1, 1, NULL, &nh);
-    if (!nh) { holds_free(h, nh); return 0; }
-
-    FideBest b_fed = { 0 }, b_std = { 0 }, b_rapid = { 0 }, b_blitz = { 0 }, b_byear = { 0 };
-    FideBest b_title = { 0 }, b_sex = { 0 }, b_flag = { 0 };
-    lp_strmap *alias_idx = lp_strmap_sized(sizeof(int));
-
-    for (int k = 0; k < nh; k++) {
-        if (!h[k].claim) continue;
-        Verts v = verts_of(h[k].path, (size_t)h[k].path_len);
-        if (v.n >= 2 && (v.said[0] == 0 || v.said[0] == LP_SAID_TUPLE) && lp_id_eq(&v.id[0], fnode)) {
-            if (v.n == 3 && v.said[1] == 0 && v.said[2] == 0) {
-                const lp_id *rel = &v.id[1], *val = &v.id[2];
-                int is_alias = 0; AliasKind ak = ALIAS_FIDE;
-                if (lp_id_eq(rel, &T_FIDE_NAME))          { is_alias = 1; ak = ALIAS_FIDE; }
-                else if (lp_id_eq(rel, &T_CHESSCOM_USER)) { is_alias = 1; ak = ALIAS_CHESSCOM; }
-                else if (lp_id_eq(rel, &T_LICHESS_USER))  { is_alias = 1; ak = ALIAS_LICHESS; }
-                else if (lp_id_eq(rel, &T_FIDE_FED))      fide_best_update(&b_fed, &h[k], val, 0);
-                else if (lp_id_eq(rel, &T_FIDE_STD))      fide_best_update(&b_std, &h[k], val, 0);
-                else if (lp_id_eq(rel, &T_FIDE_RAPID))    fide_best_update(&b_rapid, &h[k], val, 0);
-                else if (lp_id_eq(rel, &T_FIDE_BLITZ))    fide_best_update(&b_blitz, &h[k], val, 0);
-                else if (lp_id_eq(rel, &T_BIRTH_YEAR))    fide_best_update(&b_byear, &h[k], val, 0);
-
-                if (is_alias && !cp_is(val, '?') && !cp_is(val, '-')) {
-                    uint8_t akey[17]; memcpy(akey, val->b, 16); akey[16] = (uint8_t)ak;
-                    bool fr; size_t slot = lp_strmap_put(alias_idx, akey, sizeof akey, &fr);
-                    if (fr) {
-                        *(int *)lp_strmap_at(alias_idx, slot) = (int)prof->aliases.n;
-                        FideAlias *a = lp_vec_add(&prof->aliases);
-                        memset(a, 0, sizeof *a);
-                        a->name_id = *val; a->kind = ak;
-                        a->stood = h[k].stood; a->rating = h[k].r.rating; a->matches = h[k].matches;
-                    } else {
-                        FideAlias *a = &prof->aliases.v[*(int *)lp_strmap_at(alias_idx, slot)];
-                        FideBest cur = { 1, a->stood, a->rating, a->matches, a->name_id, 0 };
-                        if (standing_better(h[k].stood, h[k].r.rating, h[k].matches, 0, &cur)) {
-                            a->stood = h[k].stood; a->rating = h[k].r.rating; a->matches = h[k].matches;
-                        }
-                    }
-                }
-            } else if (v.n == 2 && v.said[1] == 0) {
-                int ti = fide_title_index(&v.id[1]);
-                if (ti >= 0) fide_best_update(&b_title, &h[k], &v.id[1], ti);
-                else if (fide_sex_str(&v.id[1])) fide_best_update(&b_sex, &h[k], &v.id[1], 0);
-                else if (fide_flag_str(&v.id[1])) fide_best_update(&b_flag, &h[k], &v.id[1], 0);
-            }
-        }
-        verts_free(&v);
-    }
-    lp_strmap_free(alias_idx);
-    holds_free(h, nh);
-
-    int any = b_fed.has || b_std.has || b_rapid.has || b_blitz.has || b_byear.has
-           || b_title.has || b_sex.has || b_flag.has || prof->aliases.n > 0;
-    if (!any) return 0;
-
-    lp_idmap *want = lp_idmap_new();
-    if (b_fed.has) lp_idmap_put(want, &b_fed.val, NULL);
-    if (b_std.has) lp_idmap_put(want, &b_std.val, NULL);
-    if (b_rapid.has) lp_idmap_put(want, &b_rapid.val, NULL);
-    if (b_blitz.has) lp_idmap_put(want, &b_blitz.val, NULL);
-    if (b_byear.has) lp_idmap_put(want, &b_byear.val, NULL);
-    for (size_t i = 0; i < prof->aliases.n; i++) lp_idmap_put(want, &prof->aliases.v[i].name_id, NULL);
-    if (lp_idmap_count(want)) reader_prefetch(rd, lp_idmap_keys(want), lp_idmap_count(want), 256);
-    lp_idmap_free(want);
-
-    prof->valid = 1;
-    prof->fnode = *fnode;
-    snprintf(prof->id, sizeof prof->id, "%s", fide_digits ? fide_digits : "");
-    if (b_title.has) prof->title = FIDE_TITLES[b_title.rank];
-    if (b_sex.has) prof->sex = fide_sex_str(&b_sex.val);
-    if (b_flag.has) prof->flag = fide_flag_str(&b_flag.val);
-    if (b_fed.has) prof->federation = reader_text(rd, &b_fed.val, 32);
-    { unsigned u = 0; if (b_byear.has && uint_from_reader(rd, &b_byear.val, &u) && u > 0) { prof->has_birth_year = 1; prof->birth_year = (int)u; } }
-    { unsigned u = 0; if (b_std.has && uint_from_reader(rd, &b_std.val, &u) && u > 0) { prof->has_standard = 1; prof->standard = (int)u; } }
-    { unsigned u = 0; if (b_rapid.has && uint_from_reader(rd, &b_rapid.val, &u) && u > 0) { prof->has_rapid = 1; prof->rapid = (int)u; } }
-    { unsigned u = 0; if (b_blitz.has && uint_from_reader(rd, &b_blitz.val, &u) && u > 0) { prof->has_blitz = 1; prof->blitz = (int)u; } }
-
-    int best_ni = -1;
-    for (size_t i = 0; i < prof->aliases.n; i++) {
-        FideAlias *a = &prof->aliases.v[i];
-        a->name = reader_text(rd, &a->name_id, 256);
-        if (a->kind != ALIAS_FIDE || !a->name || !*a->name) continue;
-        if (best_ni < 0) { best_ni = (int)i; continue; }
-        const FideAlias *cur = &prof->aliases.v[best_ni];
-        int better = 0;
-        if (a->stood != cur->stood) better = a->stood > cur->stood;
-        else if (a->stood && a->rating != cur->rating) better = a->rating > cur->rating;
-        else if (a->stood && a->matches != cur->matches) better = a->matches > cur->matches;
-        else {
-            int ac = strstr(a->name, ", ") != NULL, cc = strstr(cur->name, ", ") != NULL;
-            if (ac != cc) better = ac > cc;
-            else {
-                size_t al = strlen(a->name), cl = strlen(cur->name);
-                if (al != cl) better = al > cl;
-                else better = strcmp(a->name, cur->name) < 0;
-            }
-        }
-        if (better) best_ni = (int)i;
-    }
-    if (best_ni >= 0 && prof->aliases.v[best_ni].name) {
-        size_t len = strlen(prof->aliases.v[best_ni].name);
-        prof->name = malloc(len + 1);
-        memcpy(prof->name, prof->aliases.v[best_ni].name, len + 1);
-    }
-    /* Collapse ASCII-case-equivalent online handles (e.g. MagnusCarlsen vs magnuscarlsen
-     * on Chess.com/Lichess) into one canonical alias row; on_chess_player still queries
-     * all case variants in the database and aggregates their game counts onto this row. */
-    size_t out_n = 0;
-    for (size_t i = 0; i < prof->aliases.n; i++) {
-        FideAlias cur = prof->aliases.v[i];
-        int merged = 0;
-        if (cur.kind != ALIAS_FIDE && cur.name && *cur.name) {
-            for (size_t j = 0; j < out_n; j++) {
-                FideAlias *dst = &prof->aliases.v[j];
-                if (dst->kind != cur.kind || !dst->name || !ascii_ieq(dst->name, cur.name)) continue;
-                int cu = ascii_has_upper(cur.name), du = ascii_has_upper(dst->name);
-                int better = 0;
-                if (cu != du) better = cu > du;
-                else if (cur.stood != dst->stood) better = cur.stood > dst->stood;
-                else if (cur.stood && cur.rating != dst->rating) better = cur.rating > dst->rating;
-                else if (cur.stood && cur.matches != dst->matches) better = cur.matches > dst->matches;
-                else better = strcmp(cur.name, dst->name) < 0;
-                if (better) {
-                    free(dst->name);
-                    *dst = cur;
-                } else {
-                    free(cur.name);
-                }
-                merged = 1;
-                break;
-            }
-        }
-        if (!merged) prof->aliases.v[out_n++] = cur;
-    }
-    prof->aliases.n = out_n;
-    return 1;
-}
-
-static void emit_opt_int(lp_buf *o, const char *key, int has, int val){
-    if (has) lp_buf_fmt(o, ",\"%s\":%d", key, val);
-    else lp_buf_fmt(o, ",\"%s\":null", key);
-}
-static void emit_fide_profile_json(lp_buf *o, const FideProfile *fide){
-    if (!fide || !fide->valid) {
-        lp_buf_cstr(o, ",\"fide\":null,\"aliases\":[]");
-        return;
-    }
-    lp_buf_cstr(o, ",\"fide\":{\"id\":"); emit_str(o, fide->id[0] ? fide->id : NULL);
-    lp_buf_cstr(o, ",\"name\":"); emit_str(o, fide->name);
-    lp_buf_cstr(o, ",\"title\":"); emit_str(o, fide->title);
-    lp_buf_cstr(o, ",\"federation\":"); emit_str(o, fide->federation);
-    lp_buf_cstr(o, ",\"sex\":"); emit_str(o, fide->sex);
-    lp_buf_cstr(o, ",\"flag\":"); emit_str(o, fide->flag);
-    emit_opt_int(o, "birth_year", fide->has_birth_year, fide->birth_year);
-    emit_opt_int(o, "standard", fide->has_standard, fide->standard);
-    emit_opt_int(o, "rapid", fide->has_rapid, fide->rapid);
-    emit_opt_int(o, "blitz", fide->has_blitz, fide->blitz);
-    lp_buf_cstr(o, "},\"aliases\":[");
-    int first = 1;
-    for (size_t i = 0; i < fide->aliases.n; i++) {
-        const FideAlias *a = &fide->aliases.v[i];
-        if (!a->name || !*a->name) continue;
-        lp_buf_fmt(o, "%s{\"name\":", first ? "" : ",");
-        first = 0;
-        emit_str(o, a->name);
-        lp_buf_fmt(o, ",\"kind\":\"%s\",\"games\":%ld}", alias_kind_str(a->kind), a->games);
-    }
-    lp_buf_byte(o, ']');
-}
 /* POST /v1/chess_players {search, limit, offset}:
  * {search, offset, total, players: [{name, games, games_complete, fide_id, title}]}
  * Delegates directly to zero-SPI public.laplace_chess_players inside PostgreSQL shared buffers. */
@@ -1326,7 +514,7 @@ void on_chess_player(int c, const char *body){
     if (!chess_page(c,body,&limit,&offset,&opponents)) return;
     const char *name=api_input_text(body,"name");
     if (!name) { api_http(c, 400, "{\"error\":\"name: as a White or Black tag writes it\"}"); return; }
-    if (!fide_ready()) { api_http(c, 500, "{\"error\":\"tier0\"}"); return; }
+    if (!lp_chess_fide_ready()) { api_http(c, 500, "{\"error\":\"tier0\"}"); return; }
     lp_id value; if (!lp_text_id(TX, name, strlen(name), &value)) { api_http(c, 400, "{\"error\":\"name: no text\"}"); return; }
     PGconn *pg = api_db(); if (!pg) { unavailable(c); return; }
 
@@ -1336,11 +524,11 @@ void on_chess_player(int c, const char *body){
     FideProfile fide = { 0 };
     lp_id cand_fnode = { 0 };
     unsigned fide_q = 0;
-    int is_digits = parse_uint_str(name, &fide_q) && fide_q > 0;
+    int is_digits = lp_chess_parse_uint_str(name, &fide_q) && fide_q > 0;
     if (is_digits) {
-        lp_id fk[2] = { T_FIDE, value };
+        lp_id fk[2] = { lp_chess_T_FIDE, value };
         lp_id_compose(fk, 2, &cand_fnode);
-        if (!load_fide_profile(pg, L.rd, &cand_fnode, name, &fide)) {
+        if (!lp_chess_load_fide_profile(pg, L.rd, &cand_fnode, name, &fide)) {
             int np = 0; Hold *ph = paths_of(pg, &cand_fnode, 1, &np); holds_free(ph, np);
             if (np > 0) {
                 fide.valid = 1;
@@ -1348,24 +536,24 @@ void on_chess_player(int c, const char *body){
                 snprintf(fide.id, sizeof fide.id, "%s", name);
             } else {
                 FideLink link;
-                resolve_fide_links(pg, L.rd, &value, 1, 0, &link);
-                if (link.has_fide) load_fide_profile(pg, L.rd, &link.fnode, link.digits, &fide);
+                lp_chess_resolve_fide_links(pg, L.rd, &value, 1, 0, &link);
+                if (link.has_fide) lp_chess_load_fide_profile(pg, L.rd, &link.fnode, link.digits, &fide);
             }
         }
     } else {
         FideLink link;
-        resolve_fide_links(pg, L.rd, &value, 1, 0, &link);
+        lp_chess_resolve_fide_links(pg, L.rd, &value, 1, 0, &link);
         if (link.has_fide) {
-            load_fide_profile(pg, L.rd, &link.fnode, link.digits, &fide);
+            lp_chess_load_fide_profile(pg, L.rd, &link.fnode, link.digits, &fide);
         } else {
             ChessIdVec cv = { 0 };
-            collect_case_variant_handles(pg, name, &cv);
+            lp_chess_collect_case_variant_handles(pg, name, &cv);
             if (cv.n > 0) {
                 FideLink *clinks = calloc(cv.n, sizeof(FideLink));
-                resolve_fide_links(pg, L.rd, cv.v, cv.n, 0, clinks);
+                lp_chess_resolve_fide_links(pg, L.rd, cv.v, cv.n, 0, clinks);
                 for (size_t ci = 0; ci < cv.n; ci++) {
                     if (clinks[ci].has_fide) {
-                        load_fide_profile(pg, L.rd, &clinks[ci].fnode, clinks[ci].digits, &fide);
+                        lp_chess_load_fide_profile(pg, L.rd, &clinks[ci].fnode, clinks[ci].digits, &fide);
                         break;
                     }
                 }
@@ -1388,7 +576,7 @@ void on_chess_player(int c, const char *body){
         lp_buf_fmt(&arr, "\"\\\\x%s\"", hex);
         if (!is_digits) {
             ChessIdVec cv = { 0 };
-            collect_case_variant_handles(pg, name, &cv);
+            lp_chess_collect_case_variant_handles(pg, name, &cv);
             for (size_t ci = 0; ci < cv.n; ci++) {
                 bool fr; lp_idmap_put(name_seen, &cv.v[ci], &fr);
                 if (fr) {
@@ -1407,7 +595,7 @@ void on_chess_player(int c, const char *body){
                 }
                 if (fide.aliases.v[i].kind != ALIAS_FIDE && fide.aliases.v[i].name) {
                     ChessIdVec cv = { 0 };
-                    collect_case_variant_handles(pg, fide.aliases.v[i].name, &cv);
+                    lp_chess_collect_case_variant_handles(pg, fide.aliases.v[i].name, &cv);
                     for (size_t ci = 0; ci < cv.n; ci++) {
                         if (!lp_id_eq(&cv.v[ci], &fide.aliases.v[i].name_id))
                             lp_push(&alias_extras, ((AliasExtra){ cv.v[ci], (int)i }));
@@ -1453,7 +641,7 @@ void on_chess_player(int c, const char *body){
     if (!res || PQresultStatus(res) != PGRES_TUPLES_OK || PQntuples(res) != 1 || PQgetisnull(res, 0, 0)) {
         if (res) PQclear(res);
         lp_vec_free(&alias_extras);
-        fide_profile_free(&fide);
+        lp_chess_fide_profile_free(&fide);
         load_free(&L);
         api_reply_error(c, 503, "database", cp_err[0] ? cp_err : api_db_error());
         return;
@@ -1466,7 +654,7 @@ void on_chess_player(int c, const char *body){
         if (j) lp_json_free(j);
         PQclear(res);
         lp_vec_free(&alias_extras);
-        fide_profile_free(&fide);
+        lp_chess_fide_profile_free(&fide);
         load_free(&L);
         unavailable(c);
         return;
@@ -1511,7 +699,7 @@ void on_chess_player(int c, const char *body){
         lp_idmap_free(alias_by_id);
         free(alias_next);
         free(alias_target);
-        if (fide.aliases.n > 1) lp_sort(fide.aliases.v, fide.aliases.n, sizeof(FideAlias), alias_cmp);
+        if (fide.aliases.n > 1) lp_sort(fide.aliases.v, fide.aliases.n, sizeof(FideAlias), lp_chess_alias_cmp);
     }
     lp_vec_free(&alias_extras);
 
@@ -1535,14 +723,14 @@ void on_chess_player(int c, const char *body){
         games_load_mode(pg, &L, 1);
         size_t *pidx = malloc(sizeof(size_t) * L.n);
         for (size_t i = 0; i < L.n; i++) pidx[i] = i;
-        lines_read(pg, &L, pidx, L.n, &lines);
+        lp_chess_lines_read(pg, &L, pidx, L.n, &lines);
         free(pidx);
     }
 
     lp_buf o = { 0 };
-    lp_buf_cstr(&o, "{\"name\":"); emit_str(&o, name);
+    lp_buf_cstr(&o, "{\"name\":"); lp_chess_emit_str(&o, name);
     append_json_field(&o, j, LP_JSON_ROOT, "games_complete");
-    emit_fide_profile_json(&o, &fide);
+    lp_chess_emit_fide_profile_json(&o, &fide);
     append_json_field(&o, j, LP_JSON_ROOT, "overall");
     append_json_field(&o, j, LP_JSON_ROOT, "as_white");
     append_json_field(&o, j, LP_JSON_ROOT, "as_black");
@@ -1576,8 +764,8 @@ void on_chess_player(int c, const char *body){
             const Game *g = &L.g[page_slot[i]];
             const char *res_str = lp_json_get_str(j, gi, "result", NULL);
             if (g->replays) {
-                Replay r; game_replay(pg, &L, &lines, g, &r);
-                if (r.complete) emit_movetext(&o, &r, res_str); else lp_buf_cstr(&o, "null");
+                Replay r; lp_chess_game_replay(pg, &L, &lines, g, &r);
+                if (r.complete) lp_chess_emit_movetext(&o, &r, res_str); else lp_buf_cstr(&o, "null");
                 free(r.p);
             } else {
                 lp_buf_cstr(&o, "null");
@@ -1591,10 +779,10 @@ void on_chess_player(int c, const char *body){
     api_reply_buf(c, 200, &o);
 
     free(page_slot);
-    if (L.n > 0) paths_free(&lines);
+    if (L.n > 0) lp_chess_paths_free(&lines);
     lp_json_free(j);
     PQclear(res);
-    fide_profile_free(&fide);
+    lp_chess_fide_profile_free(&fide);
     load_free(&L);
 }
 
@@ -1604,7 +792,7 @@ void on_chess_games(int c, const char *body){
     if (!chess_page(c,body,&limit,&offset,NULL)) return;
     const char *witness=api_input_text(body,"witness");
     if (!witness) { api_http(c, 400, "{\"error\":\"witness: a source's witness, as its recipe names it\"}"); return; }
-    if (!fide_ready()) { api_http(c, 500, "{\"error\":\"tier0\"}"); return; }
+    if (!lp_chess_fide_ready()) { api_http(c, 500, "{\"error\":\"tier0\"}"); return; }
     PGconn *pg = api_db(); if (!pg) { unavailable(c); return; }
 
     char err[256];
@@ -1625,7 +813,7 @@ void on_chess_games(int c, const char *body){
     walk_trunks_records(pg, trunks.v, trunks.n, &L);
     games_load(pg, &L);
     size_t *idx = ordered(&L); lp_buf o = { 0 };
-    lp_buf_cstr(&o, "{\"witness\":"); emit_str(&o, witness);
+    lp_buf_cstr(&o, "{\"witness\":"); lp_chess_emit_str(&o, witness);
     lp_buf_fmt(&o, ",\"total\":%zu,\"offset\":%d,\"games\":", L.n, offset);
     emit_page(&o, pg, &L, idx, offset, limit, 0);
     lp_buf_byte(&o, '}');
@@ -1633,13 +821,59 @@ void on_chess_games(int c, const char *body){
     free(idx); load_free(&L); lp_vec_free(&trunks);
 }
 
+const char *lp_chess_termination_label(int slot){
+    static const char *const LABELS[10] = {
+        "Checkmate", "Resignation", "Draw by agreement", "Stalemate",
+        "Threefold repetition", "Insufficient material", "Fifty-move rule",
+        "Time forfeit", "Tablebase", "Unterminated"
+    };
+    return (slot >= 0 && slot < 10) ? LABELS[slot] : NULL;
+}
+const char *lp_chess_speed_label(int slot){
+    static const char *const LABELS[6] = {
+        "UltraBullet", "Bullet", "Blitz", "Rapid", "Classical", "Correspondence"
+    };
+    return (slot >= 0 && slot < 6) ? LABELS[slot] : NULL;
+}
+int lp_chess_read_record_mask_slots(PGconn *pg, const lp_id *rec, int *term_out, int *speed_out, int *strength_out, uint32_t *game_flags_out){
+    if (term_out) *term_out = -1;
+    if (speed_out) *speed_out = -1;
+    if (strength_out) *strength_out = -1;
+    if (game_flags_out) *game_flags_out = 0;
+    Args args = { 0 };
+    arg_ids(&args, rec, 1);
+    arg_i16(&args, 5);
+    arg_i16(&args, 7);
+    char err[128] = "";
+    PGresult *q = db_call_try(pg, LP_SQL_CHESS_MASKS_TIER, &args, err, sizeof err);
+    args_free(&args);
+    if (!q) return 0;
+    int ok = 0;
+    if (PQresultStatus(q) == PGRES_TUPLES_OK && PQntuples(q) >= 1 && !PQgetisnull(q, 0, 1) && PQgetlength(q, 0, 1) == 32) {
+        uint64_t words[4];
+        memcpy(words, PQgetvalue(q, 0, 1), 32);
+        uint64_t w2 = words[2];
+        int term = (int)((w2 >> 4) & 0xFu) - 1;
+        int spd  = (int)((w2 >> 8) & 0x7u) - 1;
+        int str  = (int)((w2 >> 11) & 0x7u) - 1;
+        uint32_t gf = (uint32_t)((w2 >> 14) & 0x3FFFFu);
+        if (term_out) *term_out = term;
+        if (speed_out) *speed_out = spd;
+        if (strength_out) *strength_out = str;
+        if (game_flags_out) *game_flags_out = gf;
+        ok = 1;
+    }
+    PQclear(q);
+    return ok;
+}
+
 static void emit_tag_kv(lp_buf *o, int *first, const char *name, const char *val){
     if (!val) return;
     lp_buf_fmt(o, "%s{\"name\":", *first ? "" : ",");
     *first = 0;
-    emit_str(o, name);
+    lp_chess_emit_str(o, name);
     lp_buf_cstr(o, ",\"value\":");
-    emit_str(o, val);
+    lp_chess_emit_str(o, val);
     lp_buf_byte(o, '}');
 }
 static void emit_tag_id(lp_buf *o, Reader *rd, int *first, const char *name, const lp_id *id, int has){
@@ -1653,7 +887,7 @@ static void emit_tag_id(lp_buf *o, Reader *rd, int *first, const char *name, con
 void on_chess_game(int c, const char *body){
     char hexin[64];
     if (!api_jstr(body, "id", hexin, sizeof hexin) || !api_valid_id(hexin)) { api_http(c, 400, "{\"error\":\"id: a record's ID\"}"); return; }
-    if (!fide_ready()) { api_http(c, 500, "{\"error\":\"tier0\"}"); return; }
+    if (!lp_chess_fide_ready()) { api_http(c, 500, "{\"error\":\"tier0\"}"); return; }
     PGconn *pg = api_db(); if (!pg) { unavailable(c); return; }
     lp_id id; lp_id_unhex(hexin, &id);
     { int nh = 0; Hold *h = paths_of(pg, &id, 1, &nh); holds_free(h, nh); if (!nh) { api_http(c, 404, "{\"error\":\"id: no record\"}"); return; } }
@@ -1662,17 +896,20 @@ void on_chess_game(int c, const char *body){
     Game *g = game_add(&L, &id);
     games_load_mode(pg, &L, 2);
     g = &L.g[0];
-    size_t one = 0; Paths lines; lines_read(pg, &L, &one, 1, &lines);
+    size_t one = 0; Paths lines; lp_chess_lines_read(pg, &L, &one, 1, &lines);
     Replay r = { 0 };
-    if (g->replays) game_replay(pg, &L, &lines, g, &r);
+    if (g->replays) lp_chess_game_replay(pg, &L, &lines, g, &r);
 
     lp_buf o = { 0 }; char hex[33];
     api_hex_id(&g->rec, hex); lp_buf_fmt(&o, "{\"id\":\"%s\",\"line\":", hex);
     if (g->has_line) { api_hex_id(&g->line, hex); lp_buf_fmt(&o, "\"%s\"", hex); } else lp_buf_cstr(&o, "null");
 
     /* Synthesize standard PGN tags at the read edge from the occurrence's structured slots. */
-    const char *result = result_str(g);
-    char *dt = date_text(L.rd, g), *tc = tc_text(L.rd, g);
+    const char *result = lp_chess_result_str(g);
+    char *dt = lp_chess_date_text(L.rd, g), *tc = lp_chess_tc_text(L.rd, g);
+    int term_slot = -1, speed_slot = -1;
+    lp_chess_read_record_mask_slots(pg, &g->rec, &term_slot, &speed_slot, NULL, NULL);
+    const char *term_label = lp_chess_termination_label(term_slot);
     lp_buf_cstr(&o, ",\"tags\":[");
     int first_tag = 1;
     emit_tag_id(&o, L.rd, &first_tag, "Event", &g->event, g->has_event);
@@ -1682,6 +919,7 @@ void on_chess_game(int c, const char *body){
     emit_tag_id(&o, L.rd, &first_tag, "White", &g->seat[0].name, g->seat[0].has_name);
     emit_tag_id(&o, L.rd, &first_tag, "Black", &g->seat[1].name, g->seat[1].has_name);
     if (result) emit_tag_kv(&o, &first_tag, "Result", result);
+    if (term_label) emit_tag_kv(&o, &first_tag, "Termination", term_label);
     emit_tag_id(&o, L.rd, &first_tag, "WhiteElo", &g->seat[0].elo, g->seat[0].has_elo);
     emit_tag_id(&o, L.rd, &first_tag, "BlackElo", &g->seat[1].elo, g->seat[1].has_elo);
     emit_tag_id(&o, L.rd, &first_tag, "WhiteFideId", &g->seat[0].fide_node, g->seat[0].has_fide);
@@ -1698,27 +936,27 @@ void on_chess_game(int c, const char *body){
     }
     lp_buf_byte(&o, ']');
 
-    emit_opt_id(&o, L.rd, "white", &g->seat[0].name, g->seat[0].has_name);
-    emit_opt_id(&o, L.rd, "black", &g->seat[1].name, g->seat[1].has_name);
-    lp_buf_cstr(&o, ",\"result\":"); emit_str(&o, result);
-    lp_buf_cstr(&o, ",\"date\":"); emit_str(&o, dt);
-    emit_opt_id(&o, L.rd, "event", &g->event, g->has_event);
-    emit_opt_id(&o, L.rd, "eco", &g->eco, g->has_eco);
+    lp_chess_emit_opt_id(&o, L.rd, "white", &g->seat[0].name, g->seat[0].has_name);
+    lp_chess_emit_opt_id(&o, L.rd, "black", &g->seat[1].name, g->seat[1].has_name);
+    lp_buf_cstr(&o, ",\"result\":"); lp_chess_emit_str(&o, result);
+    lp_buf_cstr(&o, ",\"date\":"); lp_chess_emit_str(&o, dt);
+    lp_chess_emit_opt_id(&o, L.rd, "event", &g->event, g->has_event);
+    lp_chess_emit_opt_id(&o, L.rd, "eco", &g->eco, g->has_eco);
     free(dt); free(tc);
 
     char **clock = calloc(r.n ? r.n : 1, sizeof(char *));
-    if (r.complete) clocks_read(pg, L.rd, g, clock, r.n);
-    lp_buf_cstr(&o, ",\"start_fen\":"); emit_str(&o, *r.start ? r.start : NULL);
-    lp_buf_cstr(&o, ",\"movetext\":"); if (r.complete) emit_movetext(&o, &r, result); else lp_buf_cstr(&o, "null");
+    if (r.complete) lp_chess_clocks_read(pg, L.rd, g, clock, r.n);
+    lp_buf_cstr(&o, ",\"start_fen\":"); lp_chess_emit_str(&o, *r.start ? r.start : NULL);
+    lp_buf_cstr(&o, ",\"movetext\":"); if (r.complete) lp_chess_emit_movetext(&o, &r, result); else lp_buf_cstr(&o, "null");
     lp_buf_fmt(&o, ",\"complete\":%s,\"plies\":[", r.complete ? "true" : "false");
     for (size_t i = 0; i < r.n; i++) {
         const Ply *p = &r.p[i]; api_hex_id(&p->position, hex);
         lp_buf_fmt(&o, "%s{\"ply\":%zu,\"san\":\"%s\",\"uci\":\"%s\",\"fen\":\"%s\",\"white_moved\":%s,\"position\":\"%s\",\"clock\":",
                    i ? "," : "", i + 1, p->san, p->uci, p->fen, p->white_moved ? "true" : "false", hex);
-        emit_str(&o, clock[i]); lp_buf_byte(&o, '}');
+        lp_chess_emit_str(&o, clock[i]); lp_buf_byte(&o, '}');
         free(clock[i]);
     }
     lp_buf_cstr(&o, "]}");
     api_reply_buf(c, 200, &o);
-    free(clock); free(r.p); paths_free(&lines); load_free(&L);
+    free(clock); free(r.p); lp_chess_paths_free(&lines); load_free(&L);
 }
