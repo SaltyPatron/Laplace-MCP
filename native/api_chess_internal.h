@@ -1,6 +1,8 @@
 #ifndef LAPLACE_API_CHESS_INTERNAL_H
 #define LAPLACE_API_CHESS_INTERNAL_H
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include "api_internal.h"
 #include "chess_rules.h"
 #include "chess_search.h"
