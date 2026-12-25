@@ -1,22 +1,10 @@
 #define _GNU_SOURCE
 #include "api_internal.h"
 
-/* ---- ingest_status (Laplace-MCP#28): what the database holds and how current it is, read only. Each witness: its
- * name, trust, how many parts its trunk holds after its record, and readings, how many witnesses begin with the same record (a
- * source read again without superseding its earlier reading has more than one). Then the database's sessions that
- * are not idle, as pg_stat_activity shows them to this role, and the engine's per-source ingest logs
- * (LAPLACE_INGEST_LOGS, else $LAPLACE_WORK/logs/ingest), newest first, each with its last line, and the newest
- * Laplace-Operations ingest run (LAPLACE_INGEST_RUNS, else $LAPLACE_WORK/logs/ingest-runs), its steps with their
- * exit status. A log directory that is absent is reported as such, never as null. */
-typedef struct { char name[256]; time_t mtime; long long bytes; } IsLog;
-static int is_log_cmp(const void *a, const void *b) {
-    const IsLog *x = a, *y = b;
-    return x->mtime < y->mtime ? 1 : x->mtime > y->mtime ? -1 : strcmp(x->name, y->name);
-}
-static void is_logs(lp_buf *o, const char *dir, const char *unset, const char *want, int run);
-/* The server resolves the whole registry with one batched path traversal.
- * 'parts' here excludes the record, as specified by ingest_status. Readings
- * count registrations sharing a record, never testimony or completed runs. */
+/* ---- ingest_status (Laplace-MCP#28): what the database holds and how current it is, read only.
+ * Reads live registered witnesses from the substrate, active sessions from pg_stat_activity,
+ * and durable run history from the configured application journal database (app.ingest_runs) —
+ * never scraping scattered filesystem log directories. */
 static int append_sources(int c, PGconn *pg, lp_buf *out, const char *want, int details) {
     char err[512];
     PGresult *r = db_call_try(pg, LP_SQL_WITNESSES_NAMED, NULL, err, sizeof err);
@@ -50,6 +38,85 @@ static int append_sources(int c, PGconn *pg, lp_buf *out, const char *want, int 
     return 1;
 }
 
+static void append_journal_runs(PGconn *substrate_pg, lp_buf *out, const char *want) {
+    char err[512] = "", gen[64] = "";
+    int configured = 0;
+    PGconn *jpg = db_connect_journal(db_noted(), 0, &configured, err, sizeof err);
+    if (!jpg) {
+        if (!configured) {
+            lp_buf_cstr(out, "{\"configured\":false,\"runs\":[]}");
+        } else {
+            lp_buf_cstr(out, "{\"configured\":true,\"error\":");
+            lp_json_str(out, err, strlen(err));
+            lp_buf_cstr(out, ",\"runs\":[]}");
+        }
+        return;
+    }
+    PGresult *gr = db_call_try(substrate_pg, LP_SQL_INGEST_GENERATION, NULL, err, sizeof err);
+    if (gr && PQntuples(gr) == 1 && !PQgetisnull(gr, 0, 0) && (size_t)PQgetlength(gr, 0, 0) < sizeof gen)
+        memcpy(gen, col_str(gr, 0, 0), (size_t)PQgetlength(gr, 0, 0));
+    PQclear(gr);
+
+    Args a = {0};
+    if (*gen) arg_text(&a, gen); else arg_slot(&a, SQL_TEXT);
+    if (want && *want) arg_text(&a, want); else arg_slot(&a, SQL_TEXT);
+    PGresult *r = db_call_try(jpg, LP_SQL_MCP_JOURNAL_RUNS, &a, err, sizeof err);
+    args_free(&a);
+    if (!r) {
+        lp_buf_cstr(out, "{\"configured\":true,\"error\":");
+        lp_json_str(out, err, strlen(err));
+        lp_buf_cstr(out, ",\"runs\":[]}");
+        PQfinish(jpg);
+        return;
+    }
+    lp_buf_cstr(out, "{\"configured\":true,\"runs\":[");
+    for (int i = 0; i < PQntuples(r); i++) {
+        lp_buf_fmt(out, "%s{\"run_id\":", i ? "," : "");
+        lp_json_str(out, col_str(r, i, 0), (size_t)PQgetlength(r, i, 0));
+        if (PQgetlength(r, i, 1) > 0) {
+            lp_buf_cstr(out, ",\"parent_run_id\":");
+            lp_json_str(out, col_str(r, i, 1), (size_t)PQgetlength(r, i, 1));
+        }
+        lp_buf_cstr(out, ",\"run_kind\":");
+        lp_json_str(out, col_str(r, i, 2), (size_t)PQgetlength(r, i, 2));
+        lp_buf_cstr(out, ",\"source\":");
+        lp_json_str(out, col_str(r, i, 3), (size_t)PQgetlength(r, i, 3));
+        if (PQgetlength(r, i, 4) > 0) {
+            lp_buf_cstr(out, ",\"source_id\":");
+            lp_json_str(out, col_str(r, i, 4), (size_t)PQgetlength(r, i, 4));
+        }
+        lp_buf_cstr(out, ",\"status\":");
+        lp_json_str(out, col_str(r, i, 5), (size_t)PQgetlength(r, i, 5));
+        lp_buf_cstr(out, ",\"phase\":");
+        lp_json_str(out, col_str(r, i, 6), (size_t)PQgetlength(r, i, 6));
+        lp_buf_cstr(out, ",\"started_at\":");
+        lp_json_str(out, col_str(r, i, 7), (size_t)PQgetlength(r, i, 7));
+        if (PQgetlength(r, i, 8) > 0) {
+            lp_buf_cstr(out, ",\"ended_at\":");
+            lp_json_str(out, col_str(r, i, 8), (size_t)PQgetlength(r, i, 8));
+        }
+        lp_buf_fmt(out, ",\"files_done\":%" PRId64 ",\"files_total\":%" PRId64
+                        ",\"bytes_done\":%" PRId64 ",\"bytes_total\":%" PRId64
+                        ",\"entities\":%" PRId64 ",\"physicalities\":%" PRId64
+                        ",\"attestations\":%" PRId64 ",\"elapsed_ms\":%" PRId64,
+                   col_i64(r, i, 9), col_i64(r, i, 10),
+                   col_i64(r, i, 11), col_i64(r, i, 12),
+                   col_i64(r, i, 13), col_i64(r, i, 14),
+                   col_i64(r, i, 15), col_i64(r, i, 16));
+        int64_t dec_ms = col_i64(r, i, 17), copy_ms = col_i64(r, i, 18);
+        if (dec_ms >= 0) lp_buf_fmt(out, ",\"decompose_ms\":%" PRId64, dec_ms);
+        if (copy_ms >= 0) lp_buf_fmt(out, ",\"copy_ms\":%" PRId64, copy_ms);
+        if (PQgetlength(r, i, 19) > 0) {
+            lp_buf_cstr(out, ",\"error\":");
+            lp_json_str(out, col_str(r, i, 19), (size_t)PQgetlength(r, i, 19));
+        }
+        lp_buf_byte(out, '}');
+    }
+    lp_buf_cstr(out, "]}");
+    PQclear(r);
+    PQfinish(jpg);
+}
+
 void on_ingest_status(int c, const char *body) {
     PGconn *pg = api_cc_db(c);
     if (!pg) return;
@@ -81,148 +148,11 @@ void on_ingest_status(int c, const char *body) {
         }
         PQclear(r);
     }
-    lp_buf_cstr(&out, "],\"logs\":");
-    const os_config_t *cfg = os_config();
-    const char *ld = cfg->mcp_ingest_logs[0] ? cfg->mcp_ingest_logs : NULL;
-    const char *lr = cfg->mcp_ingest_runs[0] ? cfg->mcp_ingest_runs : NULL;
-    const char *work = cfg->work[0] ? cfg->work : NULL;
-    char dir[4096] = "", runs[4096] = "";
-    if (ld && *ld) snprintf(dir, sizeof dir, "%s", ld);
-    else if (work && *work) snprintf(dir, sizeof dir, "%s/logs/ingest", work);
-    if (lr && *lr) snprintf(runs, sizeof runs, "%s", lr);
-    else if (work && *work) snprintf(runs, sizeof runs, "%s/logs/ingest-runs", work);
-    is_logs(&out, dir, "LAPLACE_INGEST_LOGS", want, 0);
-    /* Laplace-Operations ingest.sh: one directory per run, named by its UTC start (20261113T040506Z), each step's
-     * output in <step>.log and its exit status in <step>.exit once it ends. The newest run is the greatest name. */
-    lp_buf_cstr(&out, ",\"ingest_run\":");
-    os_list names = { 0 };
-    if (!runs[0]) lp_buf_cstr(&out, "{\"error\":\"no ingest run directory: neither LAPLACE_INGEST_RUNS nor LAPLACE_WORK is set\"}");
-    else if (os_list_dir(runs, &names)) {
-        lp_buf_cstr(&out, "{\"error\":\"no ingest run directory at ");
-        lp_json_escape(&out, runs, strlen(runs));
-        lp_buf_cstr(&out, "\"}");
-    } else {
-        const char *newest = NULL;
-        for (size_t entry = 0; entry < names.n; entry++) {
-            const char *name = names.item[entry];
-            char fp[4400];
-            if (strlen(name) != 16 || name[8] != 'T' || name[15] != 'Z' || (newest && strcmp(name, newest) <= 0)) continue;
-            snprintf(fp, sizeof fp, "%s/%s", runs, name);
-            if (os_is_dir(fp)) newest = name;
-        }
-        if (!newest) {
-            lp_buf_cstr(&out, "{\"error\":\"no ingest run under ");
-            lp_json_escape(&out, runs, strlen(runs));
-            lp_buf_cstr(&out, "\"}");
-        } else {
-            char run[4400];
-            snprintf(run, sizeof run, "%s/%s", runs, newest);
-            is_logs(&out, run, NULL, want, 1);
-        }
-    }
-    os_list_free(&names);
+    lp_buf_cstr(&out, "],\"journal\":");
+    append_journal_runs(pg, &out, want);
     lp_buf_fmt(&out, ",\"ms\":%.3f}", (double)(os_monotonic_ns() - t0) / 1e6);
     free(want);
     api_reply_buf(c, 200, &out);
-}
-
-/* The *.log files of one directory, newest first, each with its last line; a run's steps also carry the exit
- * status their .exit file holds, null while the step has not ended (or was cut off before it wrote one). A directory
- * that cannot be read says so instead of being left out. */
-static pthread_mutex_t gm_mu = PTHREAD_MUTEX_INITIALIZER;
-
-/* Grow the read window only while the last nonempty line starts before it.
- * Keep whole UTF-8 sequences. Report a concurrent shrink or read failure. */
-static void append_last_line(lp_buf *out, const char *path, int64_t bytes) {
-    FILE *file = fopen(path, "rb");
-    char *data = NULL;
-    size_t window = BUFSIZ;
-    while (file && bytes >= 0) {
-        size_t n = (uint64_t)bytes < window ? (size_t)bytes : window;
-        char *next = realloc(data, n ? n : 1);
-        if (!next) break;
-        data = next;
-        if (os_fseek64(file, bytes - (int64_t)n, SEEK_SET) ||
-            fread(data, 1, n, file) != n) break;
-        size_t end = n;
-        while (end && (data[end-1] == '\n' || data[end-1] == '\r')) --end;
-        size_t first = end;
-        while (first && data[first-1] != '\n' && data[first-1] != '\r') --first;
-        if (first || n == (uint64_t)bytes) {
-            lp_json_str(out, data + first, end - first);
-            free(data);
-            fclose(file);
-            return;
-        }
-        if (window > SIZE_MAX / 2) break;
-        window *= 2;
-    }
-    if (file) fclose(file);
-    free(data);
-    lp_buf_cstr(out, "null,\"read_error\":true");
-}
-static void is_logs(lp_buf *o, const char *dir, const char *unset, const char *want, int run) {
-    os_list names = { 0 };
-    if (!dir[0]) {
-        lp_buf_fmt(o, "{\"error\":\"no ingest log directory: neither %s nor LAPLACE_WORK is set\"}", unset);
-        return;
-    }
-    if (os_list_dir(dir, &names)) {
-        lp_buf_cstr(o, "{\"error\":\"no ingest log directory at ");
-        lp_json_escape(o, dir, strlen(dir));
-        lp_buf_cstr(o, "\"}");
-        os_list_free(&names);
-        return;
-    }
-    {
-        lp_vec(IsLog) logs = { 0 };
-        for (size_t entry = 0; entry < names.n; entry++) {
-            const char *name = names.item[entry];
-            size_t l = strlen(name);
-            if (l < 5 || l >= 256 || strcmp(name + l - 4, ".log")) continue;
-            char fp[4400];
-            struct stat st;
-            snprintf(fp, sizeof fp, "%s/%s", dir, name);
-            if (stat(fp, &st) || ((st.st_mode & S_IFMT) != S_IFREG)) continue;
-            IsLog x = { "", st.st_mtime, (long long)st.st_size };
-            memcpy(x.name, name, l - 4);
-            x.name[l - 4] = 0;
-            if (want[0] && strcmp(x.name, want)) continue;
-            lp_push(&logs, x);
-        }
-        lp_sort(logs.v, logs.n, sizeof *logs.v, is_log_cmp);
-        lp_buf_cstr(o, "{\"dir\":");
-        lp_json_str(o, dir, strlen(dir));
-        lp_buf_fmt(o, ",\"%s\":[", run ? "steps" : "runs");
-        for (size_t k = 0; k < logs.n; k++) {
-            char fp[4400], when[32];
-            snprintf(fp, sizeof fp, "%s/%s.log", dir, logs.v[k].name);
-            struct tm tmv;
-            pthread_mutex_lock(&gm_mu);
-            struct tm *gmt = gmtime(&logs.v[k].mtime);
-            if (gmt) tmv = *gmt; else memset(&tmv, 0, sizeof tmv);
-            pthread_mutex_unlock(&gm_mu);
-            strftime(when, sizeof when, "%Y-%m-%dT%H:%M:%SZ", &tmv);
-            lp_buf_fmt(o, "%s{\"source\":", k ? "," : "");
-            lp_json_str(o, logs.v[k].name, strlen(logs.v[k].name));
-            lp_buf_fmt(o, ",\"modified\":\"%s\",\"bytes\":%lld,\"last\":", when, logs.v[k].bytes);
-            append_last_line(o, fp, logs.v[k].bytes);
-            if (run) {
-                char status[32] = "";
-                snprintf(fp, sizeof fp, "%s/%s.exit", dir, logs.v[k].name);
-                FILE *e = fopen(fp, "rb");
-                if (e) { if (!fgets(status, sizeof status, e)) status[0] = 0; fclose(e); }
-                char *end = NULL;
-                long code = strtol(status, &end, 10);
-                if (end != status) lp_buf_fmt(o, ",\"exit\":%ld", code);
-                else lp_buf_cstr(o, ",\"exit\":null");
-            }
-            lp_buf_byte(o, '}');
-        }
-        lp_buf_cstr(o, "]}");
-        lp_vec_free(&logs);
-    }
-    os_list_free(&names);
 }
 
 /* Readiness, apart from /health's liveness: the database this process reads answers a trivial query and holds the
@@ -263,7 +193,6 @@ void on_sources(int c, const char *body) {
     (void)body;
     PGconn *pg = api_db();
     if (!pg) { api_http(c, 503, "{\"error\":\"database\"}"); return; }
-    char err[512];
     lp_buf out = { 0 };
     if (!append_sources(c, pg, &out, NULL, 0)) return;
     lp_buf_cstr(&out, "]}");

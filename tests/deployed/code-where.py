@@ -228,45 +228,18 @@ def main():
         if s['database'] != database or named != set(trunks):
             fail(f'sources: {database}: {witness}: {sorted(named)} against the trunks {trunks}')
 
-        # ingest_status: each witness with its parts and readings, the busy sessions, the engine's ingest logs (here
-        # the check's own log directory)
-        logs = fixture.scratch / 'ingest-logs'
-        logs.mkdir()
-        demo, older = 'check-code-where-demo', 'check-code-where-older'
-        (logs / f'{older}.log').write_text('reading\n')
-        os.utime(logs / f'{older}.log', (1, 1))
-        (logs / f'{demo}.log').write_text('reading demo\ndemo: 6 files, done\n\n')
-        st = call('ingest_status', {}, LAPLACE_INGEST_LOGS=logs)
+        # ingest_status: each witness with its parts and readings, the busy sessions, and the application
+        # journal status (unconfigured when LAPLACE_INGEST_JOURNAL=off).
+        st = call('ingest_status', {}, LAPLACE_INGEST_JOURNAL='off')
         own = [w for w in st['sources'] if w['id'] in trunks]
         if st['database'] != database or len(own) != 1 or own[0]['name'] != witness \
                 or own[0]['readings'] != 1 or own[0]['parts'] != 1 or not isinstance(st['activity'], list):
             fail(f'ingest_status: {own} {st["database"]} activity {type(st["activity"]).__name__}')
-        if [(x['source'], x['last']) for x in st['logs']['runs']] != [(demo, 'demo: 6 files, done'), (older, 'reading')]:
-            fail(f'ingest_status logs: {st["logs"]}')
-        only = call('ingest_status', {'source': witness}, LAPLACE_INGEST_LOGS=logs)
-        if [w['id'] for w in only['sources']] != trunks or only['logs']['runs']:
+        if st.get('journal') != {'configured': False, 'runs': []}:
+            fail(f'ingest_status journal: {st.get("journal")}')
+        only = call('ingest_status', {'source': witness}, LAPLACE_INGEST_JOURNAL='off')
+        if [w['id'] for w in only['sources']] != trunks:
             fail(f'ingest_status of {witness}: {only}')
-        just = call('ingest_status', {'source': demo}, LAPLACE_INGEST_LOGS=logs)
-        if just['sources'] or [x['source'] for x in just['logs']['runs']] != [demo]:
-            fail(f'ingest_status of {demo}: {just}')
-        # the newest Laplace-Operations ingest run (ingest.sh: <UTC>/<step>.log and .exit); absent directories say so
-        runs = fixture.scratch / 'ingest-runs'
-        (runs / '20260101T000000Z').mkdir(parents=True)
-        (runs / '20260101T000000Z' / f'{older}.log').write_text('old run\n')
-        newest = runs / '20260102T000000Z'
-        newest.mkdir()
-        (newest / f'{older}.log').write_text('reading\nwordnet: done\n')
-        (newest / f'{older}.exit').write_text('0\n')
-        (newest / f'{demo}.log').write_text('reading demo\n')
-        st = call('ingest_status', {}, LAPLACE_INGEST_LOGS=logs, LAPLACE_INGEST_RUNS=runs)
-        steps = {x['source']: (x['last'], x['exit']) for x in st['ingest_run'].get('steps', [])}
-        if not st['ingest_run']['dir'].endswith('20260102T000000Z') \
-                or steps != {older: ('wordnet: done', 0), demo: ('reading demo', None)}:
-            fail(f'ingest_status ingest_run: {st["ingest_run"]}')
-        st = call('ingest_status', {}, LAPLACE_INGEST_LOGS=logs / 'absent', LAPLACE_INGEST_RUNS=runs / 'absent')
-        if 'no ingest log directory' not in st['logs'].get('error', '') \
-                or 'no ingest run directory' not in st['ingest_run'].get('error', ''):
-            fail(f'ingest_status of absent log directories: {st["logs"]} {st["ingest_run"]}')
     print(f'code-where ok: {B} defined at retry.c:3 (3..7), called at use.c:3 in {W}; {J} defined in jitter.py and called '
           f'at :10 in {S}; a file of one def defines it; callers and callees; outlines and a plan; ingest status of {witness}')
     return 0
