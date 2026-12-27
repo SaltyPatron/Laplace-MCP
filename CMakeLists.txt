@@ -75,7 +75,7 @@ target_compile_options(lpm_program PRIVATE ${LP_C_FLAGS} -Wno-missing-field-init
 # Linking the library back into lpm introduces a second copy of the static
 # cache slots, so the decomposer can miss the selection made by os_config_init.
 target_sources(lpm_program PRIVATE ${LPM_CORE_SOURCES})
-target_link_libraries(lpm_program PRIVATE laplace_http Laplace::engine_reader Laplace::os Laplace::text Laplace::ts_runtime ${LP_SYSLIBS})
+target_link_libraries(lpm_program PRIVATE laplace_http Laplace::engine_reader Laplace::os Laplace::text Laplace::ts_runtime OpenMP::OpenMP_C ${LP_SYSLIBS})
 if(NOT WIN32)
   set_target_properties(lpm_lib lpm_program PROPERTIES
     BUILD_RPATH "${LAPLACE_ICU_DIR}/lib;${LAPLACE_PG_DIR}/lib"

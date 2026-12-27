@@ -1,5 +1,6 @@
 #include "api_internal.h"
 #include <limits.h>
+#include <omp.h>
 
 const lp_tier0_record *T0;
 lp_text *TX;
@@ -9,7 +10,6 @@ const lp_highway *api_view_highway(void) { if (!VIEW_HIGHWAY) VIEW_HIGHWAY = lp_
 static const lp_layout *VIEW_FLAGS;
 const lp_layout *api_flags(void) { if (!VIEW_FLAGS) VIEW_FLAGS = lp_flags_map(NULL); return VIEW_FLAGS; }
 
-enum { DB_POOL_MAX = 16, DB_POOL_DEFAULT = 4 };
 typedef struct {
     PGconn *pg;
     char *conninfo;
@@ -17,16 +17,16 @@ typedef struct {
 } DbPoolSlot;
 
 static pthread_mutex_t db_pool_mu = PTHREAD_MUTEX_INITIALIZER;
-static DbPoolSlot db_pool[DB_POOL_MAX];
+static DbPoolSlot *db_pool;
+static int db_pool_count;
 static _Thread_local int tl_pool_slot = -1;
 static _Thread_local PGconn *tl_pool_pg = NULL;
 static _Thread_local char tl_db_err[512];
 
 static int db_pool_limit(void) {
-    int v = os_config()->db_pool_size;
-    if (v < 1) return DB_POOL_DEFAULT;
-    if (v > DB_POOL_MAX) return DB_POOL_MAX;
-    return v;
+    const os_config_t *c = os_config();
+    if (c->db_pool_size) return c->db_pool_size;
+    return c->threads > 0 ? c->threads : omp_get_max_threads();
 }
 
 const char *api_db_error(void) {
@@ -40,7 +40,7 @@ void api_db_release(void) {
         tl_pool_slot = -1;
         tl_pool_pg = NULL;
         pthread_mutex_lock(&db_pool_mu);
-        if (slot < DB_POOL_MAX) db_pool[slot].in_use = 0;
+        db_pool[slot].in_use = 0;
         pthread_mutex_unlock(&db_pool_mu);
     }
 }
@@ -77,19 +77,32 @@ PGconn *api_db(void) {
     int need_connect = 0;
 
     pthread_mutex_lock(&db_pool_mu);
-    for (int i = 0; i < cap; i++) {
+    for (int i = 0; i < db_pool_count && i < cap; i++) {
         if (!db_pool[i].in_use && db_pool[i].pg && db_pool[i].conninfo && !strcmp(db_pool[i].conninfo, ci)) {
             slot = i;
             break;
         }
     }
     if (slot < 0) {
-        for (int i = 0; i < cap; i++) {
+        for (int i = 0; i < db_pool_count && i < cap; i++) {
             if (!db_pool[i].in_use) {
                 slot = i;
                 break;
             }
         }
+    }
+    /* Keep indices stable while growing on demand under the same mutex
+     * used by release. No slot pointer escapes this critical section. */
+    if (slot < 0 && db_pool_count < cap) {
+        DbPoolSlot *expanded = realloc(db_pool, ((size_t)db_pool_count + 1) * sizeof *expanded);
+        if (!expanded) {
+            pthread_mutex_unlock(&db_pool_mu);
+            snprintf(tl_db_err, sizeof tl_db_err, "database pool allocation failed");
+            return NULL;
+        }
+        db_pool = expanded;
+        slot = db_pool_count++;
+        db_pool[slot] = (DbPoolSlot){0};
     }
     if (slot >= 0) {
         db_pool[slot].in_use = 1;
