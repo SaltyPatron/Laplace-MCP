@@ -137,7 +137,7 @@ static void operations(int c, const char *body, bool call) {
         Args params = {0};
         if (call) arg_text(&params, name); else arg_null(&params);
         if (!call && name) arg_text(&params, name); else arg_null(&params);
-        PGresult *r = db_call_try(pg, LP_SQL_READ_OPERATIONS, &params, NULL, 0);
+        PGresult *r = lpm_read_try(pg, LP_SQL_READ_OPERATIONS, &params, NULL, 0);
         args_free(&params);
         int keep_cached = 0;
         if (!r || PQresultStatus(r) != PGRES_TUPLES_OK) db_failure(c, r);

@@ -292,7 +292,7 @@ void on_search(int c, const char *body) {
     }
     Args sa={0};arg_ids(&sa,&trunk.id,1);
     char err[512];
-    PGresult *entity_row=db_call_try(pg,LP_SQL_ENTITIES_TIER_MASK,&sa,err,sizeof err);
+    PGresult *entity_row=lpm_read_try(pg,LP_SQL_ENTITIES_TIER_MASK,&sa,err,sizeof err);
     if(!entity_row){lp_free(parts);args_free(&sa);api_http(c,503,"{\"error\":\"entity\"}");return;}
     int recorded=PQntuples(entity_row)?(int)col_i16(entity_row,0,0):-1;
     if(!np && recorded>=0)trunk.tier=(uint8_t)recorded;
@@ -303,7 +303,7 @@ void on_search(int c, const char *body) {
     int hold_cap = -1;
     int root_hub[2] = { 0, 0 };
     Hold *h=holds_capped(pg,&trunk.id,1,hold_cap,1,3,root_hub,&nh);
-    PGresult *self=db_call_try(pg,LP_SQL_PHYSICALITIES_BY_ID,&sa,err,sizeof err);
+    PGresult *self=lpm_read_try(pg,LP_SQL_PHYSICALITIES_BY_ID,&sa,err,sizeof err);
     args_free(&sa);
     if(!self){
         lp_free(parts);PQclear(entity_row);holds_free(h,nh);api_reply_error(c,503,"physicality",err);return;
@@ -420,7 +420,7 @@ void on_search(int c, const char *body) {
         have_db_coord = has_c ? 1 : 0;
         Args ha = { 0 };
         arg_ids(&ha, &trunk.id, 1);
-        PGresult *hr = db_call_try(pg, LP_SQL_ENTITIES_ORDINAL_HILBERT, &ha, err, sizeof err);
+        PGresult *hr = lpm_read_try(pg, LP_SQL_ENTITIES_ORDINAL_HILBERT, &ha, err, sizeof err);
         args_free(&ha);
         if (hr) {
             if (PQntuples(hr) > 0) {
@@ -596,7 +596,7 @@ void on_forward(int c, const char *body) {
     char id[33], err[512];
     api_hex_id(&trunk.id, id);
     uint64_t t0 = os_monotonic_ns();
-    PGresult *r = db_call_try(pg, LP_SQL_FORWARD, &a, err, sizeof err);
+    PGresult *r = lpm_read_try(pg, LP_SQL_FORWARD, &a, err, sizeof err);
     lp_free(pids);
     args_free(&a);
     if (!r) {

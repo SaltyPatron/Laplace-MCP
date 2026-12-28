@@ -37,6 +37,7 @@ void        lp_http_capture_begin(int stdio_mode);
 const char *lp_http_capture_end(int stdio_mode, int *code_out);
 void        lp_mcp_rpc(int conn, const char *body, const lp_http_shell *shell);
 int         lp_http_serve(const char *host, int port, const lp_http_shell *shell);
+int         lp_http_wait_read(int database_socket, int client_socket);
 int         lp_mcp_stdio(const lp_http_shell *shell);
 
 #endif

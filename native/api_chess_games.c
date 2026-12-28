@@ -483,7 +483,7 @@ void on_chess_players(int c, const char *body){
     arg_i32(&args, limit);
     arg_i32(&args, offset);
     char err[256] = "";
-    PGresult *res = db_call_try(pg, LP_SQL_CHESS_PLAYERS, &args, err, sizeof err);
+    PGresult *res = lpm_read_try(pg, LP_SQL_CHESS_PLAYERS, &args, err, sizeof err);
     args_free(&args);
     if (!res || PQresultStatus(res) != PGRES_TUPLES_OK || PQntuples(res) != 1 || PQgetisnull(res, 0, 0)) {
         if (res) PQclear(res);
@@ -623,7 +623,7 @@ PGresult *lp_chess_read_player(PGconn *pg, Reader *rd, const char *name, lp_id v
     arg_i32(&cp_args, limit);
     arg_i32(&cp_args, offset);
     arg_i32(&cp_args, opponents);
-    PGresult *res = db_call_try(pg, LP_SQL_CHESS_PLAYER, &cp_args, err, err_size);
+    PGresult *res = lpm_read_try(pg, LP_SQL_CHESS_PLAYER, &cp_args, err, err_size);
     args_free(&cp_args);
     lp_buf_free(&arr);
     *out = fide;
@@ -806,7 +806,7 @@ void on_chess_games(int c, const char *body){
     PGconn *pg = api_db(); if (!pg) { unavailable(c); return; }
 
     char err[256];
-    PGresult *q = db_call_try(pg, LP_SQL_WITNESS_TRUST_ID_ORDERED, NULL, err, sizeof err);
+    PGresult *q = lpm_read_try(pg, LP_SQL_WITNESS_TRUST_ID_ORDERED, NULL, err, sizeof err);
     if (!q) { unavailable(c); return; }
     lp_vec(lp_id) trunks = { 0 };
     { Reader *names = reader_new(pg);
@@ -855,7 +855,7 @@ int lp_chess_read_record_mask_slots(PGconn *pg, const lp_id *rec, int *term_out,
     arg_i16(&args, 5);
     arg_i16(&args, 7);
     char err[128] = "";
-    PGresult *q = db_call_try(pg, LP_SQL_CHESS_MASKS_TIER, &args, err, sizeof err);
+    PGresult *q = lpm_read_try(pg, LP_SQL_CHESS_MASKS_TIER, &args, err, sizeof err);
     args_free(&args);
     if (!q) return 0;
     int ok = 0;

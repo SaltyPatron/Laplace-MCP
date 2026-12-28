@@ -56,7 +56,7 @@ static void fetch_masks_batch_tier(PGconn *pg, const lp_id *ids, size_t n,
         arg_i16(&args, tlo);
         arg_i16(&args, thi);
         char err[128] = "";
-        PGresult *q = db_call_try(pg, LP_SQL_CHESS_MASKS_TIER, &args, err, sizeof err);
+        PGresult *q = lpm_read_try(pg, LP_SQL_CHESS_MASKS_TIER, &args, err, sizeof err);
         args_free(&args);
         if (!q) continue;
         if (PQresultStatus(q) == PGRES_TUPLES_OK) {
@@ -103,7 +103,7 @@ static void fetch_paths_tier_binary(PGconn *pg, const lp_id *ids, size_t n,
         arg_i16(&args, tlo);
         arg_i16(&args, thi);
         char err[128] = "";
-        PGresult *q = db_call_try(pg, LP_SQL_CHESS_PATHS_TIER, &args, err, sizeof err);
+        PGresult *q = lpm_read_try(pg, LP_SQL_CHESS_PATHS_TIER, &args, err, sizeof err);
         args_free(&args);
         if (!q) continue;
         if (PQresultStatus(q) == PGRES_TUPLES_OK) {
@@ -258,7 +258,7 @@ static size_t find_4d_twins_fast(PGconn *pg, const lp_id *anchor_rec, const lp_i
     arg_f64_bin(&na, c4[2]);
     arg_f64_bin(&na, c4[3]);
     char nerr[128] = "";
-    PGresult *q = db_call_try(pg, LP_SQL_CHESS_NEIGHBORS4D_GEODESIC, &na, nerr, sizeof nerr);
+    PGresult *q = lpm_read_try(pg, LP_SQL_CHESS_NEIGHBORS4D_GEODESIC, &na, nerr, sizeof nerr);
     args_free(&na);
     if (!q) return 0;
     lp_id cand_lines[24];
@@ -372,7 +372,7 @@ static size_t find_4d_twins_fast(PGconn *pg, const lp_id *anchor_rec, const lp_i
             arg_raw(&ca, anchor_line->b, 16);
             arg_raw(&ca, out[i].line_id.b, 16);
             char cerr[128] = "";
-            PGresult *cq = db_call_try(pg, LP_SQL_CHESS_COMPARE_CURVES4D, &ca, cerr, sizeof cerr);
+            PGresult *cq = lpm_read_try(pg, LP_SQL_CHESS_COMPARE_CURVES4D, &ca, cerr, sizeof cerr);
             args_free(&ca);
             if (cq && PQresultStatus(cq) == PGRES_TUPLES_OK && PQntuples(cq) >= 1) {
                 if (!PQgetisnull(cq, 0, 0)) out[i].frechet = col_f64(cq, 0, 0);

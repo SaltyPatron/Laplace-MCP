@@ -247,7 +247,9 @@ static void lpm_shell_finish(void *ctx) {
 
 static void lpm_dispatch_http(int c, const char *method, const char *path, const char *body, void *ctx) {
     (void)ctx;
+    lpm_http_client(c);
     api_dispatch(c, method, path, body);
+    lpm_http_client(-1);
 }
 
 static const lp_http_shell LPM_SHELL = {

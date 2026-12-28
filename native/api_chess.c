@@ -511,7 +511,7 @@ void on_chess_game_openings(int c, const char *body){
             arg_i16(&pa, 4);
             arg_i16(&pa, 4);
             char perr[128] = "";
-            PGresult *q = db_call_try(pg, LP_SQL_CHESS_PATHS_TIER, &pa, perr, sizeof perr);
+            PGresult *q = lpm_read_try(pg, LP_SQL_CHESS_PATHS_TIER, &pa, perr, sizeof perr);
             args_free(&pa);
             if (q && PQresultStatus(q) == PGRES_TUPLES_OK) {
                 int nr = PQntuples(q);

@@ -136,7 +136,7 @@ static uint8_t *held_ids(PGconn *pg, const lp_id *ids, size_t n) {
     Args a = { 0 };
     arg_ids(&a, ids, n);
     char err[256];
-    PGresult *r = db_call_try(pg, LP_SQL_ENTITIES_ORDINAL, &a, err, sizeof err);
+    PGresult *r = lpm_read_try(pg, LP_SQL_ENTITIES_ORDINAL, &a, err, sizeof err);
     args_free(&a);
     if (r) {
         for (int row = 0; row < PQntuples(r); row++) {
@@ -233,7 +233,7 @@ static int SCOPE_WITNESSES;
 static lp_id SCOPE_TRUNK;             /* the witness, when exactly one is named so */
 static lp_idmap *code_scope(PGconn *pg, Reader *rd, const char *name, int *witnesses) {
     char err[256];
-    PGresult *r = db_call_try(pg, LP_SQL_WITNESS_TRUST_ID_ORDERED, NULL, err, sizeof err);
+    PGresult *r = lpm_read_try(pg, LP_SQL_WITNESS_TRUST_ID_ORDERED, NULL, err, sizeof err);
     if (!r) { *witnesses = 0; return NULL; }
     int nw = PQntuples(r);
     lp_id *w = malloc(sizeof *w * (size_t)(nw ? nw : 1));
@@ -663,7 +663,7 @@ void on_code_search(int c, const char *body) {
         Args a = { 0 };
         arg_ids(&a, units.v, units.n);
         char err[256];
-        PGresult *r = db_call_try(pg, LP_SQL_ENTITIES_ORDINAL_HILBERT, &a, err, sizeof err);
+        PGresult *r = lpm_read_try(pg, LP_SQL_ENTITIES_ORDINAL_HILBERT, &a, err, sizeof err);
         args_free(&a);
         if (r) {
             for (int row = 0; row < PQntuples(r); row++) {

@@ -20,6 +20,8 @@ typedef intptr_t lp_ssize_t;
 #define strncasecmp _strnicmp
 #else
 #include <arpa/inet.h>
+#include <poll.h>
+#include <errno.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -30,6 +32,30 @@ typedef ssize_t lp_ssize_t;
 
 #include "laplace/http.h"
 #include "laplace/json.h"
+
+/* A request is fully read before dispatch. Wait for either reply bytes or
+ * loss of the client, without a timer, worker thread or database polling.
+ * This listener closes after one response and accepts no pipelined request. */
+int lp_http_wait_read(int database_socket, int client_socket) {
+    if (database_socket < 0 || client_socket < 0) return -1;
+#ifdef _WIN32
+    WSAPOLLFD fds[2] = {{(SOCKET)database_socket,POLLRDNORM,0},
+                        {(SOCKET)client_socket,POLLRDNORM,0}};
+    int rc;
+    do { rc = WSAPoll(fds,2,-1); } while (rc == SOCKET_ERROR && WSAGetLastError() == WSAEINTR);
+#else
+    struct pollfd fds[2] = {{database_socket,POLLIN,0},{client_socket,POLLIN,0}};
+    int rc;
+    do { rc = poll(fds,2,-1); } while (rc < 0 && errno == EINTR);
+#endif
+    if (rc < 0 || (fds[0].revents & POLLNVAL)) return -1;
+    if (fds[1].revents) {
+        char byte;
+        int received = (int)recv(client_socket,&byte,1,MSG_PEEK);
+        return received == 0 ? 0 : -1;
+    }
+    return 1;
+}
 
 #include <stdio.h>
 #include <stdlib.h>

@@ -7,7 +7,7 @@
  * never scraping scattered filesystem log directories. */
 static int append_sources(int c, PGconn *pg, lp_buf *out, const char *want, int details) {
     char err[512];
-    PGresult *r = db_call_try(pg, LP_SQL_WITNESSES_NAMED, NULL, err, sizeof err);
+    PGresult *r = lpm_read_try(pg, LP_SQL_WITNESSES_NAMED, NULL, err, sizeof err);
     if (!r) {
         api_reply_error(c, 500, "witness", err);
         return 0;
@@ -52,7 +52,7 @@ static void append_journal_runs(PGconn *substrate_pg, lp_buf *out, const char *w
         }
         return;
     }
-    PGresult *gr = db_call_try(substrate_pg, LP_SQL_INGEST_GENERATION, NULL, err, sizeof err);
+    PGresult *gr = lpm_read_try(substrate_pg, LP_SQL_INGEST_GENERATION, NULL, err, sizeof err);
     if (gr && PQntuples(gr) == 1 && !PQgetisnull(gr, 0, 0) && (size_t)PQgetlength(gr, 0, 0) < sizeof gen)
         memcpy(gen, col_str(gr, 0, 0), (size_t)PQgetlength(gr, 0, 0));
     PQclear(gr);
@@ -60,7 +60,7 @@ static void append_journal_runs(PGconn *substrate_pg, lp_buf *out, const char *w
     Args a = {0};
     if (*gen) arg_text(&a, gen); else arg_slot(&a, SQL_TEXT);
     if (want && *want) arg_text(&a, want); else arg_slot(&a, SQL_TEXT);
-    PGresult *r = db_call_try(jpg, LP_SQL_MCP_JOURNAL_RUNS, &a, err, sizeof err);
+    PGresult *r = lpm_read_try(jpg, LP_SQL_MCP_JOURNAL_RUNS, &a, err, sizeof err);
     args_free(&a);
     if (!r) {
         lp_buf_cstr(out, "{\"configured\":true,\"error\":");
@@ -134,7 +134,7 @@ void on_ingest_status(int c, const char *body) {
     char err[512];
     PGresult *r;
     lp_buf_cstr(&out, "],\"activity\":[");
-    r = db_call_try(pg, LP_SQL_MCP_ACTIVITY, NULL, err, sizeof err);
+    r = lpm_read_try(pg, LP_SQL_MCP_ACTIVITY, NULL, err, sizeof err);
     if (r) {
         for (int i = 0; i < PQntuples(r); i++) {
             const char *u = col_str(r, i, 1), *st = col_str(r, i, 2), *q = col_str(r, i, 4);
@@ -162,7 +162,7 @@ void on_ready(int c) {
     PGconn *pg = api_cc_db(c);
     if (!pg) return;
     char err[512];
-    PGresult *r = db_call_try(pg, LP_SQL_MCP_READY, NULL, err, sizeof err);
+    PGresult *r = lpm_read_try(pg, LP_SQL_MCP_READY, NULL, err, sizeof err);
     if (!r || PQntuples(r) != 1) {
         const char *msg = r ? PQerrorMessage(pg) : err;
         lp_buf b = { 0 };
@@ -202,7 +202,7 @@ void on_sources(int c, const char *body) {
 void on_catalog(int c,const char *body){
     (void)body;PGconn *pg=api_db();if(!pg){api_http(c,503,"{\"error\":\"database\"}");return;}
     char err[512];
-    PGresult *r=db_call_try(pg,LP_SQL_MCP_CATALOG,NULL,err,sizeof err);
+    PGresult *r=lpm_read_try(pg,LP_SQL_MCP_CATALOG,NULL,err,sizeof err);
     if(!r||PQntuples(r)!=1){PQclear(r);api_http(c,503,"{\"error\":\"catalog_unavailable\"}");return;}
     char *json=strdup(col_str(r,0,0));PQclear(r);api_http(c,200,json);free(json);
 }
@@ -217,7 +217,7 @@ void on_library(int c,const char *body){
     Args args={0};
     if(*after){lp_id cursor={0};lp_id_unhex(after,&cursor);arg_id(&args,&cursor);}else arg_null(&args);
     char err[512];
-    PGresult *rows=db_call_try(pg,LP_SQL_LIBRARY_PAGE,&args,err,sizeof err);
+    PGresult *rows=lpm_read_try(pg,LP_SQL_LIBRARY_PAGE,&args,err,sizeof err);
     args_free(&args);
     if(!rows){api_http(c,503,"{\"error\":\"library_unavailable\"}");return;}
     int count=PQntuples(rows),more=count>64;if(more)count=64;
