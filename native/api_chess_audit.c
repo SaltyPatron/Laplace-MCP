@@ -1560,61 +1560,11 @@ void on_chess_player_audit(int c, const char *body){
 
     Reader *rd = reader_new(pg);
     FideProfile fide = { 0 };
-    lp_id cand_fnode = { 0 };
-    unsigned fide_q = 0;
-    int is_digits = lp_chess_parse_uint_str(name, &fide_q) && fide_q > 0;
-    ChessIdVec case_vars = { 0 };
-    if (!is_digits) lp_chess_collect_case_variant_handles(pg, name, &case_vars);
-
-    if (is_digits) {
-        lp_id fk[2] = { lp_chess_T_FIDE, value };
-        lp_id_compose(fk, 2, &cand_fnode);
-        if (!lp_chess_load_fide_profile(pg, rd, &cand_fnode, name, &fide)) {
-            FideLink link; lp_chess_resolve_fide_links(pg, rd, &value, 1, 0, &link);
-            if (link.has_fide) lp_chess_load_fide_profile(pg, rd, &link.fnode, link.digits, &fide);
-        }
-    } else if (case_vars.n > 0) {
-        FideLink *cl = calloc(case_vars.n, sizeof(FideLink));
-        lp_chess_resolve_fide_links(pg, rd, case_vars.v, case_vars.n, 0, cl);
-        for (size_t ci = 0; ci < case_vars.n; ci++)
-            if (cl[ci].has_fide) { lp_chess_load_fide_profile(pg, rd, &cl[ci].fnode, cl[ci].digits, &fide); break; }
-        free(cl);
-    }
-
-    lp_idmap *name_seen = lp_idmap_new();
-    lp_buf arr = { 0 }; lp_buf_byte(&arr, '{');
-    char hex[33];
-    lp_idmap_put(name_seen, &value, NULL);
-    api_hex_id(&value, hex); lp_buf_fmt(&arr, "\"\\\\x%s\"", hex);
-    for (size_t ci = 0; ci < case_vars.n; ci++) {
-        bool fr; lp_idmap_put(name_seen, &case_vars.v[ci], &fr);
-        if (fr) { api_hex_id(&case_vars.v[ci], hex); lp_buf_fmt(&arr, ",\"\\\\x%s\"", hex); }
-    }
-    lp_vec_free(&case_vars);
-    if (fide.valid) {
-        for (size_t i = 0; i < fide.aliases.n; i++) {
-            bool fr; lp_idmap_put(name_seen, &fide.aliases.v[i].name_id, &fr);
-            if (fr) { api_hex_id(&fide.aliases.v[i].name_id, hex); lp_buf_fmt(&arr, ",\"\\\\x%s\"", hex); }
-        }
-    }
-    lp_buf_byte(&arr, '}'); lp_buf_byte(&arr, 0);
-    lp_idmap_free(name_seen);
-
-    char fide_param[40] = { 0 };
-    const char *fide_val = NULL;
-    if (fide.valid) { api_hex_id(&fide.fnode, hex); snprintf(fide_param, sizeof fide_param, "\\x%s", hex); fide_val = fide_param; }
-    else if (is_digits) { api_hex_id(&cand_fnode, hex); snprintf(fide_param, sizeof fide_param, "\\x%s", hex); fide_val = fide_param; }
-
-    /* Fetch up to 6,000 most recent games via laplace_chess_player */
-    Args cp_args = { 0 };
-    arg_text(&cp_args, (const char *)arr.b);
-    if (fide_val) arg_text(&cp_args, fide_val); else arg_null(&cp_args);
-    arg_i32(&cp_args, 6000);
-    arg_i32(&cp_args, 0);
-    arg_i32(&cp_args, 0);
+    /* The SQL reader materializes the career once, then slices it for display.
+       Request its whole int32 range and verify the result in that same snapshot. */
     char cp_err[256] = "";
-    PGresult *res = db_call_try(pg, LP_SQL_CHESS_PLAYER, &cp_args, cp_err, sizeof cp_err);
-    args_free(&cp_args); lp_buf_free(&arr);
+    PGresult *res = lp_chess_read_player(pg, rd, name, value, INT32_MAX, 0, 0,
+                                          &fide, NULL, cp_err, sizeof cp_err);
 
     if (!res || PQresultStatus(res) != PGRES_TUPLES_OK || PQntuples(res) != 1 || PQgetisnull(res, 0, 0)) {
         if (res) PQclear(res);
@@ -1636,13 +1586,37 @@ void on_chess_player_audit(int c, const char *body){
 
     uint32_t games_arr = lp_json_get(j, LP_JSON_ROOT, "games");
     uint32_t ng = lp_json_count(j, games_arr);
+    int64_t total = -1;
+    if (lp_json_kind(j, games_arr) != LP_JSON_ARRAY ||
+        !lp_json_get_i64(j, LP_JSON_ROOT, "total", &total) || total != ng) {
+        lp_json_free(j);
+        lp_chess_fide_profile_free(&fide);
+        reader_free(rd);
+        api_reply_error(c, 503, "coverage", "Player read did not return the entire career");
+        return;
+    }
     AuditedGame *ag = calloc(ng ? ng : 1, sizeof(AuditedGame));
     size_t nag = 0;
 
     lp_vec(lp_id) rec_ids = { 0 }, line_ids = { 0 }, elo_recs = { 0 };
     int *ag_to_elo = malloc((ng ? ng : 1) * sizeof(int));
+    if (!ag || !ag_to_elo) {
+        free(ag); free(ag_to_elo);
+        lp_json_free(j);
+        lp_chess_fide_profile_free(&fide);
+        reader_free(rd);
+        api_reply_error(c, 503, "memory", "Unable to allocate career records");
+        return;
+    }
+    int total_wins = 0, total_losses = 0, total_draws = 0;
     for (uint32_t i = 0; i < ng; i++) {
         uint32_t gi = lp_json_item(j, games_arr, i);
+        int64_t oc = -1;
+        if (lp_json_get_i64(j, gi, "outcome", &oc)) {
+            if (oc == 2) total_wins++;
+            else if (oc == 0) total_losses++;
+            else if (oc == 1) total_draws++;
+        }
         const char *id_s = lp_json_get_str(j, gi, "id", NULL);
         const char *ln_s = lp_json_get_str(j, gi, "line", NULL);
         if (!id_s || !api_valid_id(id_s) || !ln_s || !api_valid_id(ln_s)) continue;
@@ -1650,7 +1624,7 @@ void on_chess_player_audit(int c, const char *body){
         lp_id_unhex(id_s, &g->rec_id);
         lp_id_unhex(ln_s, &g->line_id);
         bool aw = false; lp_json_get_bool(j, gi, "as_white", &aw); g->as_white = aw ? 1 : 0;
-        int64_t oc = -1; lp_json_get_i64(j, gi, "outcome", &oc); g->outcome = (int)oc;
+        g->outcome = (int)oc;
         const char *s;
         if ((s = lp_json_get_str(j, gi, "white", NULL))) snprintf(g->white, sizeof g->white, "%s", s);
         if ((s = lp_json_get_str(j, gi, "black", NULL))) snprintf(g->black, sizeof g->black, "%s", s);
@@ -1712,7 +1686,7 @@ void on_chess_player_audit(int c, const char *body){
     lp_vec_free(&pos_uniq);
 
     /* Career profile & repertoire accumulators */
-    int total_wins = 0, total_losses = 0, total_draws = 0;
+    int evaluated = 0, evaluated_wins = 0, short_wins = 0, missing_masks = 0;
     int comp_wins = 0, untimed_wins = 0, flag_down_wins = 0, mate_wins = 0, comeback_wins = 0, w2w_wins = 0, syz_games = 0;
     int career_sacs = 0, career_opp_hang = 0, career_opp_punished = 0;
     double sum_self_hr = 0.0, sum_opp_hr = 0.0, sum_self_br = 0.0;
@@ -1760,6 +1734,7 @@ void on_chess_player_audit(int c, const char *body){
 
         const Verts *lv = lp_chess_path_at(&line_paths, &g->line_id);
         if (!lv || lv->n < 2) continue;
+        evaluated++;
         g->plies = (int)(lv->n - 1);
         sum_plies += g->plies;
 
@@ -1776,11 +1751,14 @@ void on_chess_player_audit(int c, const char *body){
             w1_cap = lv->n + 64;
             w1_tmp = realloc(w1_tmp, w1_cap * sizeof(uint64_t));
         }
+        int incomplete_masks = 0;
         w1_tmp[0] = 0;
         for (size_t k = 1; k < lv->n; k++) {
             int64_t pmi = lp_idmap_find(pos_masks, &lv->id[k]);
             w1_tmp[k] = (pmi >= 0) ? ((const MaskWords *)lp_idmap_at(pos_masks, (size_t)pmi))->w1 : 0ULL;
+            if (!w1_tmp[k]) incomplete_masks = 1;
         }
+        missing_masks += incomplete_masks;
 
         int last_lead = 0, final_opp_ahead = 0;
         size_t last_sac_ply = 0;
@@ -1868,7 +1846,8 @@ void on_chess_player_audit(int c, const char *body){
         }
         if (g->syz_plies > 0) syz_games++;
         if (g->outcome == 2) {
-            total_wins++;
+            evaluated_wins++;
+            if (g->is_short) short_wins++;
             if (g->is_untimed) untimed_wins++;
             if (g->is_flag_while_down) flag_down_wins++;
             if (g->competitive) comp_wins++;
@@ -1877,8 +1856,7 @@ void on_chess_player_audit(int c, const char *body){
             if (g->wire_to_wire) w2w_wins++;
             if (best_elo_any_idx < 0 || g->opp_elo > ag[best_elo_any_idx].opp_elo) best_elo_any_idx = (int)i;
             if (g->competitive && (best_elo_comp_idx < 0 || g->opp_elo > ag[best_elo_comp_idx].opp_elo)) best_elo_comp_idx = (int)i;
-        } else if (g->outcome == 0) total_losses++;
-        else if (g->outcome == 1) total_draws++;
+        }
 
         /* Repertoire aggregation (group by color + base opening family name before ':') */
         if (g->opening_name[0] || g->opening_eco[0]) {
@@ -1951,9 +1929,10 @@ void on_chess_player_audit(int c, const char *body){
     for (size_t i = 0; i < nag; i++) {
         AuditedGame *g = &ag[i];
         int ok = used_timed_filter ? g->competitive : (g->outcome == 2 && !g->is_short && !g->is_flag_while_down);
-        if (ok) lp_push(&pool, g);
+        if (g->plies > 0 && ok) lp_push(&pool, g);
     }
 
+    size_t frontier_size = 0;
     /* Exact 5-axis Pareto frontier over pool (uncompensated discipline, mutual rigor, Elo, craft, depth/resilience) */
     for (size_t i = 0; i < pool.n; i++) {
         AuditedGame *a = pool.v[i];
@@ -1973,7 +1952,7 @@ void on_chess_player_audit(int c, const char *body){
                 break;
             }
         }
-        if (!dominated) a->pareto = 1;
+        if (!dominated) { a->pareto = 1; frontier_size++; }
     }
 
     if (pool.n > 1) lp_sort(pool.v, pool.n, sizeof(AuditedGame *), audit_cmp_masterpiece);
@@ -2063,7 +2042,7 @@ void on_chess_player_audit(int c, const char *body){
         lp_vec_free(&sl_pos);
     }
 
-    /* Plane 3: Fast geodesic GiST nomination on Winning 4D Style Centroid + top 4 signature wins (~350ms total!) */
+    /* Plane 3: GiST nomination on the winning style centroid and selected signature wins. */
     TwinGame style_twins[6];
     size_t n_style_twins = (win_cn > 0)
         ? find_4d_twins_fast(pg, NULL, NULL, win_c, 6, 0, style_twins)
@@ -2115,17 +2094,37 @@ void on_chess_player_audit(int c, const char *body){
     lp_buf_cstr(&o, "{\"name\":"); lp_chess_emit_str(&o, name);
     lp_chess_emit_fide_profile_json(&o, &fide);
     lp_buf_fmt(&o,
+        ",\"coverage\":{\"recorded\":%u,\"invalid_ids\":%zu,\"missing_paths\":%zu,"
+        "\"evaluated\":%d,\"evaluated_wins\":%d,\"short_wins\":%d,\"unscored\":%u,"
+        "\"incomplete_masks\":%d,\"rate_games\":%d,\"eligible\":%zu,\"frontier\":%zu,"
+        "\"output_limit\":%d,\"shortlisted\":%zu,\"twin_probes\":%zu,\"repertoire_rows\":%zu,"
+        "\"missing_path_games\":[",
+        ng, (size_t)ng - nag, nag - (size_t)evaluated, evaluated, evaluated_wins, short_wins,
+        ng - total_wins - total_draws - total_losses, missing_masks, hr_cnt, pool.n, frontier_size,
+        limit, shortlist.n, twin_probes, nrep);
+    bool first_missing = true;
+    for (size_t i = 0; i < nag; i++) {
+        if (ag[i].plies) continue;
+        char rec_hex[33], line_hex[33];
+        api_hex_id(&ag[i].rec_id, rec_hex);
+        api_hex_id(&ag[i].line_id, line_hex);
+        if (!first_missing) lp_buf_byte(&o, ',');
+        first_missing = false;
+        lp_buf_fmt(&o, "{\"id\":\"%s\",\"line\":\"%s\"}", rec_hex, line_hex);
+    }
+    lp_buf_cstr(&o, "]}");
+    lp_buf_fmt(&o,
         ",\"corpus_profile\":{\"total_games\":%zu,\"wins\":%d,\"losses\":%d,\"draws\":%d,"
         "\"competitive_wins\":%d,\"used_timed_filter\":%s,\"untimed_wins\":%d,\"flag_while_down_wins\":%d,"
         "\"checkmate_wins\":%d,\"comeback_wins\":%d,\"wire_to_wire_wins\":%d,\"syzygy_games\":%d,"
         "\"verified_sacrifices\":%d,\"career_punish_rate\":%.4f,"
         "\"avg_plies\":%.1f,\"avg_self_hanging_rate\":%.4f,\"avg_self_blunder_rate\":%.4f,\"avg_opp_hanging_rate\":%.4f,"
         "\"phase_discipline\":{\"opening\":",
-        nag, total_wins, total_losses, total_draws,
+        (size_t)ng, total_wins, total_losses, total_draws,
         comp_wins, used_timed_filter ? "true" : "false", untimed_wins, flag_down_wins,
         mate_wins, comeback_wins, w2w_wins, syz_games,
         career_sacs, career_opp_hang ? (double)career_opp_punished / career_opp_hang : 1.0,
-        nag ? (double)sum_plies / (double)nag : 0.0,
+        evaluated ? (double)sum_plies / (double)evaluated : 0.0,
         hr_cnt ? sum_self_hr / hr_cnt : 0.0,
         hr_cnt ? sum_self_br / hr_cnt : 0.0,
         hr_cnt ? sum_opp_hr / hr_cnt : 0.0);
@@ -2160,10 +2159,9 @@ void on_chess_player_audit(int c, const char *body){
     }
     lp_buf_byte(&o, ']');
 
-    /* Opening Repertoire Matrix (top 24 families across White & Black) */
+    /* All opening families by side */
     lp_buf_cstr(&o, ",\"repertoire\":[");
-    size_t nrep_out = nrep < 24 ? nrep : 24;
-    for (size_t i = 0; i < nrep_out; i++) {
+    for (size_t i = 0; i < nrep; i++) {
         const RepEntry *re = &reps[i];
         int scored = re->wins + re->draws + re->losses;
         double score = scored ? ((double)re->wins + 0.5 * re->draws) / scored : 0.0;

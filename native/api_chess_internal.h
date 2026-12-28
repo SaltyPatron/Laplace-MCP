@@ -60,6 +60,12 @@ typedef struct {
     int has_blitz, blitz;
     lp_vec(FideAlias) aliases;
 } FideProfile;
+
+typedef struct { lp_id id; int alias_idx; } ChessAliasExtra;
+typedef lp_vec(ChessAliasExtra) ChessAliasExtras;
+PGresult *lp_chess_read_player(PGconn *pg, Reader *rd, const char *name, lp_id value,
+                               int limit, int offset, int opponents, FideProfile *out,
+                               ChessAliasExtras *extras, char *err, size_t err_size);
 typedef struct {
     uint8_t has_fide;
     lp_id fnode;

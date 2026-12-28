@@ -508,18 +508,10 @@ static void append_json_field(lp_buf *o, const lp_json *j, uint32_t obj, const c
     lp_buf_put(o, raw, n);
 }
 
-/* POST /v1/chess_player {name, limit, offset, opponents} */
-void on_chess_player(int c, const char *body){
-    int limit=25,offset=0,opponents=25;
-    if (!chess_page(c,body,&limit,&offset,&opponents)) return;
-    const char *name=api_input_text(body,"name");
-    if (!name) { api_http(c, 400, "{\"error\":\"name: as a White or Black tag writes it\"}"); return; }
-    if (!lp_chess_fide_ready()) { api_http(c, 500, "{\"error\":\"tier0\"}"); return; }
-    lp_id value; if (!lp_text_id(TX, name, strlen(name), &value)) { api_http(c, 400, "{\"error\":\"name: no text\"}"); return; }
-    PGconn *pg = api_db(); if (!pg) { unavailable(c); return; }
-
-    Load L = { 0 }; L.rd = reader_new(pg);
-
+/* Both profile and career analysis must read the same set of names and seats. */
+PGresult *lp_chess_read_player(PGconn *pg, Reader *rd, const char *name, lp_id value,
+                               int limit, int offset, int opponents, FideProfile *out,
+                               ChessAliasExtras *extras, char *err, size_t err_size){
     /* Resolve unique FIDE profile and attested aliases/handles (never merge ambiguous names). */
     FideProfile fide = { 0 };
     lp_id cand_fnode = { 0 };
@@ -528,7 +520,7 @@ void on_chess_player(int c, const char *body){
     if (is_digits) {
         lp_id fk[2] = { lp_chess_T_FIDE, value };
         lp_id_compose(fk, 2, &cand_fnode);
-        if (!lp_chess_load_fide_profile(pg, L.rd, &cand_fnode, name, &fide)) {
+        if (!lp_chess_load_fide_profile(pg, rd, &cand_fnode, name, &fide)) {
             int np = 0; Hold *ph = paths_of(pg, &cand_fnode, 1, &np); holds_free(ph, np);
             if (np > 0) {
                 fide.valid = 1;
@@ -536,24 +528,24 @@ void on_chess_player(int c, const char *body){
                 snprintf(fide.id, sizeof fide.id, "%s", name);
             } else {
                 FideLink link;
-                lp_chess_resolve_fide_links(pg, L.rd, &value, 1, 0, &link);
-                if (link.has_fide) lp_chess_load_fide_profile(pg, L.rd, &link.fnode, link.digits, &fide);
+                lp_chess_resolve_fide_links(pg, rd, &value, 1, 0, &link);
+                if (link.has_fide) lp_chess_load_fide_profile(pg, rd, &link.fnode, link.digits, &fide);
             }
         }
     } else {
         FideLink link;
-        lp_chess_resolve_fide_links(pg, L.rd, &value, 1, 0, &link);
+        lp_chess_resolve_fide_links(pg, rd, &value, 1, 0, &link);
         if (link.has_fide) {
-            lp_chess_load_fide_profile(pg, L.rd, &link.fnode, link.digits, &fide);
+            lp_chess_load_fide_profile(pg, rd, &link.fnode, link.digits, &fide);
         } else {
             ChessIdVec cv = { 0 };
             lp_chess_collect_case_variant_handles(pg, name, &cv);
             if (cv.n > 0) {
                 FideLink *clinks = calloc(cv.n, sizeof(FideLink));
-                lp_chess_resolve_fide_links(pg, L.rd, cv.v, cv.n, 0, clinks);
+                lp_chess_resolve_fide_links(pg, rd, cv.v, cv.n, 0, clinks);
                 for (size_t ci = 0; ci < cv.n; ci++) {
                     if (clinks[ci].has_fide) {
-                        lp_chess_load_fide_profile(pg, L.rd, &clinks[ci].fnode, clinks[ci].digits, &fide);
+                        lp_chess_load_fide_profile(pg, rd, &clinks[ci].fnode, clinks[ci].digits, &fide);
                         break;
                     }
                 }
@@ -564,8 +556,6 @@ void on_chess_player(int c, const char *body){
     }
 
     /* Deduplicate all player name IDs (queried name + attested FIDE/online aliases + case-variant online handles) into one bytea[] literal. */
-    typedef struct { lp_id id; int alias_idx; } AliasExtra;
-    lp_vec(AliasExtra) alias_extras = { 0 };
     lp_idmap *name_seen = lp_idmap_new();
     lp_buf arr = { 0 };
     lp_buf_byte(&arr, '{');
@@ -597,8 +587,8 @@ void on_chess_player(int c, const char *body){
                     ChessIdVec cv = { 0 };
                     lp_chess_collect_case_variant_handles(pg, fide.aliases.v[i].name, &cv);
                     for (size_t ci = 0; ci < cv.n; ci++) {
-                        if (!lp_id_eq(&cv.v[ci], &fide.aliases.v[i].name_id))
-                            lp_push(&alias_extras, ((AliasExtra){ cv.v[ci], (int)i }));
+                        if (extras && !lp_id_eq(&cv.v[ci], &fide.aliases.v[i].name_id))
+                            lp_push(extras, ((ChessAliasExtra){ cv.v[ci], (int)i }));
                         bool cfr; lp_idmap_put(name_seen, &cv.v[ci], &cfr);
                         if (cfr) {
                             api_hex_id(&cv.v[ci], hex);
@@ -633,10 +623,30 @@ void on_chess_player(int c, const char *body){
     arg_i32(&cp_args, limit);
     arg_i32(&cp_args, offset);
     arg_i32(&cp_args, opponents);
-    char cp_err[256] = "";
-    PGresult *res = db_call_try(pg, LP_SQL_CHESS_PLAYER, &cp_args, cp_err, sizeof cp_err);
+    PGresult *res = db_call_try(pg, LP_SQL_CHESS_PLAYER, &cp_args, err, err_size);
     args_free(&cp_args);
     lp_buf_free(&arr);
+    *out = fide;
+    return res;
+}
+
+/* POST /v1/chess_player {name, limit, offset, opponents} */
+void on_chess_player(int c, const char *body){
+    int limit=25,offset=0,opponents=25;
+    if (!chess_page(c,body,&limit,&offset,&opponents)) return;
+    const char *name=api_input_text(body,"name");
+    if (!name) { api_http(c, 400, "{\"error\":\"name: as a White or Black tag writes it\"}"); return; }
+    if (!lp_chess_fide_ready()) { api_http(c, 500, "{\"error\":\"tier0\"}"); return; }
+    lp_id value; if (!lp_text_id(TX, name, strlen(name), &value)) { api_http(c, 400, "{\"error\":\"name: no text\"}"); return; }
+    PGconn *pg = api_db(); if (!pg) { unavailable(c); return; }
+
+    Load L = { 0 }; L.rd = reader_new(pg);
+
+    FideProfile fide = { 0 };
+    ChessAliasExtras alias_extras = { 0 };
+    char cp_err[256] = "";
+    PGresult *res = lp_chess_read_player(pg, L.rd, name, value, limit, offset, opponents,
+                                          &fide, &alias_extras, cp_err, sizeof cp_err);
 
     if (!res || PQresultStatus(res) != PGRES_TUPLES_OK || PQntuples(res) != 1 || PQgetisnull(res, 0, 0)) {
         if (res) PQclear(res);
