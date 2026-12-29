@@ -65,7 +65,7 @@ LpEngineHandle *api_engine(char *error, size_t capacity) {
             cfg.config_path = configuration->config_path;
             cfg.profile = configuration->profile;
         }
-        process_engine = lp_engine_init_config(&cfg, error, capacity);
+        process_engine = lp_engine_init_deferred(&cfg, error, capacity);
         if (process_engine && atexit(close_engine)) {
             close_engine();
             snprintf(error, capacity, "Cannot register Engine shutdown");

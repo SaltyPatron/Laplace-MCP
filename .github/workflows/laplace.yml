@@ -1,12 +1,20 @@
 # Laplace-MCP on its runner: the service built with icx as the engine is, against the Laplace-Native package and the
 # engine's reader from Laplace-Engine (both checked out beside it), under Laplace-Operations' floating-point contract
 # (private: the secret LAPLACE_CHECKOUT, agents.sh's), and its own checks. The runner's environment (runner/.env, from
-# agents.sh) names its build root and the machine's dependencies, tier 0 and grammars. No check here starts a server,
-# makes a database or connects to one: the database checks (tests/deployed/) run after Laplace-Operations has deployed a
-# merge to main, against the deployed database through the deployed lpm (Laplace-Operations laplace.yml, job tests).
+# agents.sh) names the build root and dependencies. Local HTTP checks compare
+# the linked ABI with its packaged CLI. Installed readback is owned by Operations.
 name: Laplace-MCP
 on:
   workflow_dispatch:
+    inputs:
+      engine_revision:
+        description: Exact Engine candidate supplied by release selection
+        type: string
+        required: false
+      native_revision:
+        description: Exact Native candidate supplied by release selection
+        type: string
+        required: false
   push:
     branches: [main]
   pull_request:
@@ -23,10 +31,27 @@ jobs:
         with: { path: Laplace-MCP, persist-credentials: false }
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with: { repository: "${{ github.repository_owner }}/Laplace-Operations", ref: main, path: Laplace-Operations, token: "${{ secrets.LAPLACE_CHECKOUT }}", persist-credentials: false }
-      # Siblings at the revisions staging last verified (Laplace-Operations components.lock.tsv), never at their main.
-      - name: Sibling revisions from the version lock
+      - name: Resolve the candidate pair before any package build
         id: lock
-        run: awk -F'\t' '!/^#/ && NF == 3 { print $1 "=" $3 }' Laplace-Operations/components.lock.tsv | tee -a "$GITHUB_OUTPUT"
+        env:
+          GH_TOKEN: ${{ secrets.LAPLACE_CHECKOUT }}
+          NATIVE: ${{ inputs.native_revision }}
+          ENGINE: ${{ inputs.engine_revision }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$NATIVE$ENGINE" ]]; then
+            if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+              # A consumer and its supplier can land together, before the
+              # installed lock advances. Release CI pins both explicitly.
+              NATIVE=$(gh api "repos/$GITHUB_REPOSITORY_OWNER/Laplace-Native/commits/main" --jq .sha)
+              ENGINE=$(gh api "repos/$GITHUB_REPOSITORY_OWNER/Laplace-Engine/commits/main" --jq .sha)
+            else
+              NATIVE=$(awk -F'\t' '$1=="native"{print $3}' Laplace-Operations/components.lock.tsv)
+              ENGINE=$(awk -F'\t' '$1=="engine"{print $3}' Laplace-Operations/components.lock.tsv)
+            fi
+          fi
+          [[ "$ENGINE" =~ ^[a-f0-9]{40}$ && "$NATIVE" =~ ^[a-f0-9]{40}$ ]]
+          printf 'engine=%s\nnative=%s\n' "$ENGINE" "$NATIVE" | tee -a "$GITHUB_OUTPUT"
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with: { repository: "${{ github.repository_owner }}/Laplace-Native", ref: "${{ steps.lock.outputs.native }}", path: Laplace-Native, persist-credentials: false }
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
