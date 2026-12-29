@@ -29,7 +29,7 @@ int api_plain_arg(const char *s) {
     return s && s[0] && s[0] != '-' && strlen(s) < 4096;
 }
 
-void api_on_engine(int c, char **av) {
+static void engine_job(int c, char **av) {
     char *log = NULL;
     int code = 127;
     if (!os_run_captured(av, 0, LP_CAPTURE_ALL, &log, &code)) {
@@ -42,6 +42,26 @@ void api_on_engine(int c, char **av) {
     lp_buf_byte(&out, '}');
     free(log);
     api_reply_buf(c, code == 0 ? 200 : 500, &out);
+}
+
+void api_on_engine(int c, char **av) {
+    if (!strcmp(av[1], "ingest") && (!av[2] || strcmp(av[2], "--catalog"))) {
+        engine_job(c, av);
+        return;
+    }
+    char error[512] = {0};
+    LpEngineHandle *h = api_engine(error, sizeof error);
+    if (!h) { api_reply_error(c, 503, "Engine unavailable", error); return; }
+    LpEngineQuery query = { .tokens = (const char *const *)(av + 1) };
+    while (query.tokens[query.count]) query.count++;
+    int rc = lp_engine_query_batch(h, &query, 1, NULL, NULL, error, sizeof error);
+    if (rc) { api_reply_error(c, 502, "Engine read failed", error); return; }
+    lp_buf out = {0};
+    lp_buf_cstr(&out, "{\"exit\":0,\"log\":");
+    lp_json_str(&out, query.text, query.bytes);
+    lp_buf_byte(&out, '}');
+    lp_engine_queries_free(&query, 1);
+    api_reply_buf(c, 200, &out);
 }
 
 void on_hop(int c, const char *body) {
@@ -87,14 +107,20 @@ void on_pull(int c, const char *body) {
 
 /* History recovery and execution of the internal firmware precede resolve.
  * Preserve those events without letting a partial stream count as a turn. */
-static int turn_events(lp_buf *out, const char *stream, bool read_only) {
+static int turn_events(lp_buf *out, const char *stream, bool read_only, char *detail, size_t capacity) {
+    const char *start = stream;
     size_t left = strlen(stream);
     bool history = false, internal = false, resolved = false, realized = false, witnessed = false, finished = false;
-    bool first = true;
+    bool first = true, witnessing = false;
     while (left) {
+        while (left && isspace((unsigned char)*stream)) { stream++; left--; }
+        if (!left) break;
         size_t used = 0, n = 0;
         lp_json *doc = lp_json_parse_prefix(stream, left, &used);
-        if (!doc) return 0;
+        if (!doc) {
+            snprintf(detail, capacity, "Invalid JSON at receipt byte %zu", (size_t)(stream - start));
+            return 0;
+        }
         const char *event = api_input_field(doc, "event");
         const char *raw = lp_json_text(doc, LP_JSON_ROOT, &n);
         bool ok = event && used && !finished;
@@ -102,11 +128,16 @@ static int turn_events(lp_buf *out, const char *stream, bool read_only) {
             if (!strcmp(event, "resolve")) resolved = true;
             else if (!strcmp(event, "history") && !history && !internal) history = true;
             else if (!strcmp(event, "internal") && !internal) internal = true;
-            else ok = internal && (!strcmp(event, "instruction") || !strcmp(event, "packed_spans") ||
+            else ok = internal && (!strcmp(event, "instruction") || !strcmp(event, "observation_keys") ||
+                !strcmp(event, "packed_spans") ||
                 !strcmp(event, "binding") || !strcmp(event, "reply") || !strcmp(event, "operation") ||
                 !strcmp(event, "operation_error") || !strcmp(event, "watch"));
         }
         else if (ok && witnessed) ok = finished = !strcmp(event, "work");
+        else if (ok && realized && internal && !witnessing && !strcmp(event, "instruction")) {
+            const char *op = api_input_field(doc, "op");
+            ok = witnessing = op && !strcmp(op, "WITNESS");
+        }
         else if (ok && realized) {
             bool wrote;
             ok = witnessed = !strcmp(event, "witness") &&
@@ -119,6 +150,8 @@ static int turn_events(lp_buf *out, const char *stream, bool read_only) {
             first = false;
             lp_buf_put(out, raw, n);
         }
+        if (!ok) snprintf(detail, capacity, "Unexpected event %.48s at receipt byte %zu",
+                          event ? event : "(missing)", (size_t)(stream - start));
         lp_json_free(doc);
         if (!ok) return 0;
         stream += used;
@@ -127,25 +160,7 @@ static int turn_events(lp_buf *out, const char *stream, bool read_only) {
     return finished;
 }
 
-static void turn_receipt(int c, char **av, bool read_only) {
-    lp_buf out = {0};
-    lp_buf_fmt(&out, "{\"exit\":0,\"events\":[");
-    char *stream = NULL;
-    int code = 127;
-    bool ok = os_run_captured(av, 0, LP_CAPTURE_ALL, &stream, &code) &&
-              !code && stream && turn_events(&out, stream, read_only);
-    free(stream);
-    if (!ok) {
-        lp_buf_free(&out);
-        api_http(c, 502, "{\"error\":\"missing or incomplete engine turn receipt\"}");
-        return;
-    }
-    lp_buf_fmt(&out, "]}");
-    api_reply_buf(c, 200, &out);
-}
-
 void on_turn(int c, const char *body) {
-    char seed_text[32];
     lp_json *args = lp_json_parse(body, strlen(body));
     if (!args) { api_http(c, 400, "{\"error\":\"turn arguments\"}"); return; }
     bool has_session = lp_json_get(args, 0, "session") != LP_JSON_NONE;
@@ -162,23 +177,48 @@ void on_turn(int c, const char *body) {
         (lp_json_get(args, 0, "read") == LP_JSON_NONE || lp_json_get_bool(args, 0, "read", &read_only)) &&
         (lp_json_get(args, 0, "receipt") == LP_JSON_NONE || lp_json_get_bool(args, 0, "receipt", &receipt));
     if (!valid) { lp_json_free(args); api_http(c, 400, "{\"error\":\"invalid turn arguments\"}"); return; }
-    char *av[14];
-    int k = 0;
-    av[k++] = (char *)ENGINE;
-    av[k++] = "turn";
-    if (read_only) av[k++] = "--read";
-    if (has_session) { av[k++] = "--session"; av[k++] = (char *)session; }
-    if (has_user) { av[k++] = "--as"; av[k++] = (char *)user; }
-    if (has_seed) {
-        snprintf(seed_text, sizeof seed_text, "%" PRId64, seed);
-        av[k++] = "--seed"; av[k++] = seed_text;
+    char error[512] = {0};
+    LpEngineHandle *h = api_engine(error, sizeof error);
+    if (!h) {
+        api_reply_error(c, 503, "Engine unavailable", error);
+        lp_json_free(args);
+        return;
     }
-    if (receipt) av[k++] = "--receipt-stdout";
-    av[k++] = "--";
-    av[k++] = (char *)text;
-    av[k] = NULL;
-    if (receipt) turn_receipt(c, av, read_only);
-    else api_on_engine(c, av);
+    LpEngineAuthorityScope authority = {
+        .capabilities = LP_CAP_READ | (read_only ? 0 : LP_CAP_ATTEST),
+        .allow_write = !read_only
+    };
+    LpEngineTurnRequest request = {
+        .prompt = text, .session = session, .user = user, .seed = seed,
+        .read_only = read_only, .authority = &authority
+    };
+    LpEngineTurnResponse response = {0};
+    LpEngineDiagnostics events = {0};
+    int rc = receipt ? lp_engine_turn_diagnostics(h, &request, &response, NULL, NULL, &events)
+                     : lp_engine_turn(h, &request, &response);
+    if (rc) {
+        api_reply_error(c, 502, "Engine turn failed", response.error);
+    } else {
+        lp_buf out = {0};
+        lp_buf_cstr(&out, "{\"exit\":0,");
+        if (receipt) {
+            lp_buf_cstr(&out, "\"events\":[");
+            if (events.receipt && turn_events(&out, events.receipt, read_only, error, sizeof error)) {
+                lp_buf_cstr(&out, "]}");
+                api_reply_buf(c, 200, &out);
+            } else {
+                lp_buf_free(&out);
+                api_reply_error(c, 502, "Missing or incomplete Engine turn receipt", error);
+            }
+        } else {
+            lp_buf_cstr(&out, "\"log\":");
+            lp_json_str(&out, response.text ? response.text : "", response.text_len);
+            lp_buf_byte(&out, '}');
+            api_reply_buf(c, 200, &out);
+        }
+    }
+    lp_engine_diagnostics_free(&events);
+    lp_engine_turn_response_free(&response);
     lp_json_free(args);
 }
 

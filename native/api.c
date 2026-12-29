@@ -45,6 +45,36 @@ void api_db_release(void) {
     }
 }
 
+/* One Engine serves both transports. Start lazily so offline commands
+ * remain usable and a failed database connection can be retried. */
+static pthread_mutex_t engine_mu = PTHREAD_MUTEX_INITIALIZER;
+static LpEngineHandle *process_engine;
+
+static void close_engine(void) {
+    lp_engine_free(process_engine);
+    process_engine = NULL;
+}
+
+LpEngineHandle *api_engine(char *error, size_t capacity) {
+    pthread_mutex_lock(&engine_mu);
+    if (!process_engine) {
+        const os_config_t *configuration = os_config();
+        LpEngineConfig cfg = { .conninfo = laplace_db() };
+        if (configuration->explicit_config) {
+            cfg.config_path = configuration->config_path;
+            cfg.profile = configuration->profile;
+        }
+        process_engine = lp_engine_init_config(&cfg, error, capacity);
+        if (process_engine && atexit(close_engine)) {
+            close_engine();
+            snprintf(error, capacity, "Cannot register Engine shutdown");
+        }
+    }
+    LpEngineHandle *h = process_engine;
+    pthread_mutex_unlock(&engine_mu);
+    return h;
+}
+
 void api_engine_resolve(void) {
     const os_config_t *c = os_config();
     if (c->engine[0]) ENGINE = c->engine;

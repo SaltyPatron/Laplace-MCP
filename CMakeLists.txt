@@ -75,7 +75,7 @@ target_compile_options(lpm_program PRIVATE ${LP_C_FLAGS} -Wno-missing-field-init
 # Linking the library back into lpm introduces a second copy of the static
 # cache slots, so the decomposer can miss the selection made by os_config_init.
 target_sources(lpm_program PRIVATE ${LPM_CORE_SOURCES})
-target_link_libraries(lpm_program PRIVATE laplace_http Laplace::engine_reader Laplace::os Laplace::text Laplace::ts_runtime OpenMP::OpenMP_C ${LP_SYSLIBS})
+target_link_libraries(lpm_program PRIVATE laplace_http Laplace::engine_reader Laplace::os Laplace::text Laplace::ts_runtime Laplace::laplace_static Laplace::engine_abi OpenMP::OpenMP_C ${LP_SYSLIBS})
 if(NOT WIN32)
   set_target_properties(lpm_lib lpm_program PROPERTIES
     BUILD_RPATH "${LAPLACE_ICU_DIR}/lib;${LAPLACE_PG_DIR}/lib"
@@ -86,6 +86,15 @@ enable_testing()
 add_test(NAME check COMMAND lpm_program check)
 
 set(LAPLACE_MCP_PACKAGE_DIR ${CMAKE_INSTALL_LIBDIR}/cmake/LaplaceMCP)
+if(WIN32)
+  # A changed DLL can retain a byte-identical import library. Refresh even
+  # when Ninja has no reason to relink the executable.
+  add_custom_target(lpm_engine_runtime
+    COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:lpm_program>"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:Laplace::engine_abi>" "$<TARGET_FILE_DIR:lpm_program>"
+    DEPENDS Laplace::engine_abi VERBATIM)
+  add_dependencies(lpm_program lpm_engine_runtime)
+endif()
 install(TARGETS lpm_program RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(TARGETS lpm_lib LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
 install(TARGETS laplace_http EXPORT LaplaceMCPTargets ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
@@ -98,5 +107,7 @@ write_basic_package_version_file(${CMAKE_CURRENT_BINARY_DIR}/LaplaceMCPConfigVer
 install(FILES ${CMAKE_CURRENT_BINARY_DIR}/LaplaceMCPConfig.cmake ${CMAKE_CURRENT_BINARY_DIR}/LaplaceMCPConfigVersion.cmake
         DESTINATION ${LAPLACE_MCP_PACKAGE_DIR})
 if(LAPLACE_INSTALL_ENGINE)
+  install(IMPORTED_RUNTIME_ARTIFACTS Laplace::engine_abi
+          RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR} LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
   install(PROGRAMS "${LaplaceEngine_PROGRAM}" DESTINATION ${CMAKE_INSTALL_BINDIR})
 endif()

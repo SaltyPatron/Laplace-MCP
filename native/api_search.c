@@ -388,7 +388,9 @@ static char *bridge_query(const char *query, lp_buf *info, double *ms, const cha
     Terms qt;
     code_terms(query, &qt);
     int words = 0, added = 0, first = 1;
-    for (int qi = 0; qi < qt.n && words < 16; qi++) {
+    LpEngineQuery queries[sizeof qt.id / sizeof qt.id[0]] = {0};
+    const char *args[sizeof qt.id / sizeof qt.id[0]][7];
+    for (int qi = 0; qi < qt.n; qi++) {
         const char *w = qt.text[qi];
         size_t l = strlen(w);
         if (l < 3 || l > 40) continue;
@@ -396,15 +398,22 @@ static char *bridge_query(const char *query, lp_buf *info, double *ms, const cha
         if (bridge_has((const char *)seen.b, w)) { seen.n--; continue; }
         seen.n--;
         lp_buf_fmt(&seen, "%s\n", w);
+        const char *tokens[] = { "translate", "-n", concepts, "--", w, lang, lang };
+        memcpy(args[words], tokens, sizeof tokens);
+        queries[words] = (LpEngineQuery){ .count = 7, .tokens = args[words] };
         words++;
-        char *av[] = { (char *)ENGINE, "translate", "-n", concepts, "--", (char *)w, (char *)lang, (char *)lang, NULL };
-        char *log = NULL;
-        int code = 0;
-        if (!os_run_captured(av, 20, LP_CAPTURE_ALL, &log, &code) || code != 0) {
-            free(log); lp_buf_free(&out); lp_buf_free(&seen);
-            *error = "{\"error\":\"vocabulary bridge engine execution failed\"}";
-            return NULL;
-        }
+    }
+    char detail[512] = {0};
+    LpEngineHandle *h = words ? api_engine(detail, sizeof detail) : NULL;
+    if (words && (!h || lp_engine_query_batch(h, queries, words, NULL, NULL, detail, sizeof detail))) {
+        lp_buf_free(&out); lp_buf_free(&seen);
+        *ms = (double)(os_monotonic_ns() - t0) / 1e6;
+        *error = "{\"error\":\"vocabulary bridge engine execution failed\"}";
+        return NULL;
+    }
+    for (int qi = 0; qi < words; qi++) {
+        const char *w = args[qi][4];
+        char *log = queries[qi].text;
         int listed = 0;
         lp_buf wj = { 0 };
         for (char *line = log; line && *line;) {
@@ -452,8 +461,8 @@ static char *bridge_query(const char *query, lp_buf *info, double *ms, const cha
             first = 0;
         }
         lp_buf_free(&wj);
-        free(log);
     }
+    lp_engine_queries_free(queries, words);
     lp_buf_byte(info, '}');
     lp_buf_free(&seen);
     *ms = (double)(os_monotonic_ns() - t0) / 1e6;

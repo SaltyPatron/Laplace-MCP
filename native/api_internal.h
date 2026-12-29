@@ -3,6 +3,7 @@
 #include <limits.h>
 
 #include "api.h"
+#include "engine_abi.h"
 #include "laplace/http.h"
 #include "lpm.h"
 #include "lpm_config.h"
@@ -32,6 +33,7 @@ extern const char *ENGINE;
 const lp_highway *api_view_highway(void);
 const lp_layout *api_flags(void);
 void api_engine_resolve(void);
+LpEngineHandle *api_engine(char *error, size_t capacity);
 void api_hex_id(const lp_id *id, char out[33]);
 int api_valid_id(const char *s);
 PGconn *api_db(void);

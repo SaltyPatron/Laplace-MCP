@@ -1,4 +1,4 @@
-/* The installed CLI describes the arguments it consumes. A caller chooses
+/* The linked Engine describes the arguments it consumes. A caller chooses
  * data operands, never an executable, a path, a connection or command text. */
 #include "api_internal.h"
 
@@ -26,14 +26,12 @@ static bool enabled(const lp_json *catalog, uint32_t operation) {
 }
 
 static lp_json *describe(int c, char **raw) {
-    char *av[] = {(char *)ENGINE, "describe", NULL};
-    int code = -1;
+    size_t bytes = 0;
     lp_json *j = NULL;
-    if (os_run_captured(av, 0, LP_CAPTURE_ALL, raw, &code) && !code && *raw)
-        j = lp_json_parse(*raw, strlen(*raw));
+    if (!lp_engine_describe(raw, &bytes)) j = lp_json_parse(*raw, bytes);
     if (j && lp_json_kind(j, lp_json_get(j, 0, "operations")) == LP_JSON_ARRAY) return j;
     if (j) lp_json_free(j);
-    free(*raw);
+    lp_engine_description_free(*raw);
     api_reply_error(c, 503, "Engine operation catalog unavailable", NULL);
     return NULL;
 }
@@ -62,7 +60,7 @@ void on_describe(int c, const char *body) {
     api_reply_buf(c, 200, &out);
 done:
     lp_json_free(catalog);
-    free(raw);
+    lp_engine_description_free(raw);
 }
 
 static char *as_argument(const lp_json *req, uint32_t node, const char *type) {
@@ -155,7 +153,7 @@ void on_engine(int c, const char *body) {
             }
         }
         lp_json_free(catalog);
-        free(raw);
+        lp_engine_description_free(raw);
     }
     if (req) lp_json_free(req);
     if (!handled) api_reply_error(c, 400, "unavailable Engine operation or invalid arguments", NULL);
