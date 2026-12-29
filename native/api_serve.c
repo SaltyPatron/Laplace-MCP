@@ -45,7 +45,7 @@ static void engine_job(int c, char **av) {
 }
 
 void api_on_engine(int c, char **av) {
-    if (!strcmp(av[1], "ingest") && (!av[2] || strcmp(av[2], "--catalog"))) {
+    if (!strcmp(av[1], "ingest") && (!av[2] || (strcmp(av[2], "--catalog") && strcmp(av[2], "--plan")))) {
         engine_job(c, av);
         return;
     }
