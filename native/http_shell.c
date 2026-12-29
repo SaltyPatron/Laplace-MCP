@@ -404,7 +404,7 @@ void lp_mcp_rpc(int conn, const char *body, const lp_http_shell *shell) {
 
         int cap_code = 500;
         const char *cap_body = lp_http_capture_end(0, &cap_code);
-        int is_err = cap_code != 200;
+        int is_err = cap_code < 200 || cap_code >= 300;
 
         lp_buf out = { 0 };
         lp_buf_cstr(&out, "{\"jsonrpc\":\"2.0\",\"id\":");

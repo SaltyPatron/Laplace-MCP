@@ -1,52 +1,34 @@
 #include "api_internal.h"
 
+static void submit(int c,const char *operand){
+    char error[512]={0},id[37]={0};
+    LpEngineHandle *h=api_engine(error,sizeof error);
+    if(!h){api_reply_error(c,503,"Engine unavailable",error);return;}
+    int rc=lp_engine_ingest_submit(h,operand,NULL,lpm_cancelled,NULL,id,sizeof id,error,sizeof error);
+    if(rc){api_reply_error(c,rc==2?400:503,"Ingest submission failed",error);return;}
+    lp_buf out={0};
+    lp_buf_fmt(&out,"{\"status\":\"queued\",\"queue_id\":\"%s\"}",id);
+    api_reply_buf(c,202,&out);
+}
+
 void on_ingest(int c, const char *body) {
     char path[4096];
-    if (!api_jstr(body, "path", path, sizeof path) || !(path[0] == '/' || (isalpha((unsigned char)path[0]) && path[1] == ':'))) {
-        api_http(c, 400, "{\"error\":\"path\"}");
+    if (!api_jstr(body, "path", path, sizeof path) || !(path[0] == '/' ||
+        (isalpha((unsigned char)path[0]) && path[1] == ':' && (path[2]=='/' || path[2]=='\\')))) {
+        api_http(c, 400, "{\"error\":\"absolute path required\"}");
         return;
     }
-    if (!os_exists(path)) {
-        api_http(c, 400, "{\"error\":\"path not found\"}");
-        return;
-    }
-    char *av[] = { (char *)ENGINE, "ingest", path, NULL };
-    char *log = NULL;
-    int code = 127;
-    if (!os_run_captured(av, 0, LP_CAPTURE_ALL, &log, &code)) {
-        api_http(c, 500, "{\"error\":\"engine\"}");
-        return;
-    }
-    lp_buf out = { 0 };
-    lp_buf_fmt(&out, "{\"exit\":%d,\"engine\":\"laplace ingest\",\"log\":", code);
-    lp_json_str(&out, log ? log : "", strlen(log ? log : ""));
-    lp_buf_byte(&out, '}');
-    free(log);
-    api_reply_buf(c, code == 0 ? 200 : 500, &out);
+    submit(c,path);
 }
 
 int api_plain_arg(const char *s) {
     return s && s[0] && s[0] != '-' && strlen(s) < 4096;
 }
 
-static void engine_job(int c, char **av) {
-    char *log = NULL;
-    int code = 127;
-    if (!os_run_captured(av, 0, LP_CAPTURE_ALL, &log, &code)) {
-        api_http(c, 500, "{\"error\":\"engine\"}");
-        return;
-    }
-    lp_buf out = { 0 };
-    lp_buf_fmt(&out, "{\"exit\":%d,\"log\":", code);
-    lp_json_str(&out, log ? log : "", strlen(log ? log : ""));
-    lp_buf_byte(&out, '}');
-    free(log);
-    api_reply_buf(c, code == 0 ? 200 : 500, &out);
-}
-
 void api_on_engine(int c, char **av) {
     if (!strcmp(av[1], "ingest") && (!av[2] || (strcmp(av[2], "--catalog") && strcmp(av[2], "--plan")))) {
-        engine_job(c, av);
+        if(!av[2] || av[3]){api_http(c,400,"{\"error\":\"one ingest operand required\"}");return;}
+        submit(c,av[2]);
         return;
     }
     char error[512] = {0};
