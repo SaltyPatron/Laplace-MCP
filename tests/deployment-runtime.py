@@ -116,7 +116,7 @@ class Deployment(unittest.TestCase):
                    'host_dependencies': {}, 'files': {deployment.CONTROLLER:
                    hashlib.sha256(content).hexdigest()} if controller else {}}
         resources = ('share/prepared/tier0.bin', 'share/prepared/tier0.flags', 'share/prepared/tier0.flags.layout',
-                     'share/prepared/tier0.highway', 'share/prepared/tier0.chess', 'share/manifest/banks.tsv',
+                     'share/prepared/tier0.highway', 'share/prepared/tier0.chess', 'share/prepared/tier0.routes', 'share/manifest/banks.tsv',
                      'share/firmware/program.firmware', 'share/grammars/test.so', 'libexec/laplace-client.py')
         receipt['files'].update({name: hashlib.sha256(b'fixture').hexdigest() for name in resources})
         identity = hashlib.sha256(json.dumps(receipt, sort_keys=True).encode()).hexdigest()
