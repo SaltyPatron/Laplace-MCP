@@ -5,6 +5,7 @@
 #include "walk.h"
 void lpm_read_scope(PGconn *,const char *connection);
 void lpm_read_end(void);
+int32_t lpm_cancelled(void *context);
 void lpm_http_client(int client);
 PGresult *lpm_read_try(PGconn *pg,LpSqlId id,Args *args,char *err,size_t errsz);
 #endif

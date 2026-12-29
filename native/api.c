@@ -1,4 +1,5 @@
 #include "api_internal.h"
+#include "reader_input.h"
 #include <limits.h>
 #include <omp.h>
 
@@ -231,17 +232,11 @@ const char *api_capture_end(int stdio_mode, int *code_out) {
 }
 
 const char *api_jvalue(const char *body, const char *key) {
-    const lp_json *j = api_jdoc(body);
-    return lp_json_text(j, lp_json_get(j, LP_JSON_ROOT, key), NULL);
+    return lp_input_jvalue(api_jdoc(body),key);
 }
 
 int api_jstr(const char *body, const char *key, char *out, size_t cap) {
-    const lp_json *j = api_jdoc(body);
-    size_t n = 0;
-    const char *s = lp_json_string(j, lp_json_get(j, LP_JSON_ROOT, key), &n);
-    int ok = s && n < cap && !memchr(s, 0, n);
-    if (ok) { memcpy(out, s, n); out[n] = 0; }
-    return ok;
+    return lp_input_jstr(api_jdoc(body),key,out,cap);
 }
 
 int api_jbool(const char *body, const char *key, int dflt) {
@@ -252,19 +247,13 @@ int api_jbool(const char *body, const char *key, int dflt) {
 }
 
 int api_jint(const char *body, const char *key, int *out) {
-    const lp_json *j = api_jdoc(body);
-    int64_t v;
-    int ok = lp_json_integer(j, lp_json_get(j, LP_JSON_ROOT, key), &v) && v >= INT_MIN && v <= INT_MAX;
-    if (ok) *out = (int)v;
-    return ok;
+    return lp_input_jint(api_jdoc(body),key,out);
 }
 
 /* Borrow decoded JSON strings until api_http clears the request. Validate
  * the entire list first to preserve the caller's array ordinals. */
 const char *api_input_field(const lp_json *j, const char *key) {
-    size_t n = 0;
-    const char *s = lp_json_string(j, lp_json_get(j, LP_JSON_ROOT, key), &n);
-    return s && n && !memchr(s, 0, n) ? s : NULL;
+    return lp_input_input_field(j,key);
 }
 
 const char *api_input_text(const char *body, const char *key) {
@@ -285,23 +274,7 @@ const char *api_optional_text(int c, const char *body, const char *field) {
 }
 
 size_t api_parse_str_array(const char *body, const char *key, const char ***items) {
-    const lp_json *j = api_jdoc(body);
-    uint32_t list = lp_json_get(j, LP_JSON_ROOT, key);
-    *items = NULL;
-    if (lp_json_kind(j, list) != LP_JSON_ARRAY) return 0;
-    uint32_t count = lp_json_count(j, list);
-    if (!count || count > INT_MAX) return 0; /* downstream ordinals are signed int */
-    const char **values = lp_alloc(sizeof *values * count);
-    for (uint32_t i = 0; i < count; i++) {
-        uint32_t item = lp_json_item(j, list, i);
-        if (lp_json_kind(j, item) == LP_JSON_OBJECT) item = lp_json_get(j, item, "text");
-        size_t n = 0;
-        const char *s = lp_json_string(j, item, &n);
-        if (!s || memchr(s, 0, n)) { lp_free(values); return 0; }
-        values[i] = s;
-    }
-    *items = values;
-    return count;
+    return lp_input_parse_str_array(api_jdoc(body),key,items);
 }
 
 int api_name_entity(const char *text, lp_ref *trunk, lp_ref *parts, size_t cap, size_t *nparts) {

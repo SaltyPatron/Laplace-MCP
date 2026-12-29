@@ -33,6 +33,22 @@ typedef ssize_t lp_ssize_t;
 #include "laplace/http.h"
 #include "laplace/json.h"
 
+/* Synchronous Engine cancellation hook. Stdio requests have no socket.
+ * Never consume bytes or block behind the database's own wait loop. */
+int lp_http_disconnected(int client_socket) {
+    if (client_socket < 0) return 0;
+#ifdef _WIN32
+    WSAPOLLFD f = {(SOCKET)client_socket, POLLRDNORM, 0};
+    int rc = WSAPoll(&f, 1, 0);
+    if (rc == SOCKET_ERROR) return WSAGetLastError() != WSAEINTR;
+#else
+    struct pollfd f = {client_socket, POLLIN, 0};
+    int rc = poll(&f, 1, 0);
+    if (rc < 0) return errno != EINTR;
+#endif
+    return rc > 0 && f.revents != 0;
+}
+
 /* A request is fully read before dispatch. Wait for either reply bytes or
  * loss of the client, without a timer, worker thread or database polling.
  * This listener closes after one response and accepts no pipelined request. */

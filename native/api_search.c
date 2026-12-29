@@ -405,7 +405,7 @@ static char *bridge_query(const char *query, lp_buf *info, double *ms, const cha
     }
     char detail[512] = {0};
     LpEngineHandle *h = words ? api_engine(detail, sizeof detail) : NULL;
-    if (words && (!h || lp_engine_query_batch(h, queries, words, NULL, NULL, detail, sizeof detail))) {
+    if (words && (!h || lp_engine_query_batch(h, queries, words, lpm_cancelled, NULL, detail, sizeof detail))) {
         lp_buf_free(&out); lp_buf_free(&seen);
         *ms = (double)(os_monotonic_ns() - t0) / 1e6;
         *error = "{\"error\":\"vocabulary bridge engine execution failed\"}";

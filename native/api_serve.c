@@ -54,7 +54,7 @@ void api_on_engine(int c, char **av) {
     if (!h) { api_reply_error(c, 503, "Engine unavailable", error); return; }
     LpEngineQuery query = { .tokens = (const char *const *)(av + 1) };
     while (query.tokens[query.count]) query.count++;
-    int rc = lp_engine_query_batch(h, &query, 1, NULL, NULL, error, sizeof error);
+    int rc = lp_engine_query_batch(h, &query, 1, lpm_cancelled, NULL, error, sizeof error);
     if (rc) { api_reply_error(c, 502, "Engine read failed", error); return; }
     lp_buf out = {0};
     lp_buf_cstr(&out, "{\"exit\":0,\"log\":");
@@ -194,8 +194,8 @@ void on_turn(int c, const char *body) {
     };
     LpEngineTurnResponse response = {0};
     LpEngineDiagnostics events = {0};
-    int rc = receipt ? lp_engine_turn_diagnostics(h, &request, &response, NULL, NULL, &events)
-                     : lp_engine_turn(h, &request, &response);
+    int rc = receipt ? lp_engine_turn_diagnostics(h, &request, &response, lpm_cancelled, NULL, &events)
+                     : lp_engine_turn_cancelable(h, &request, &response, lpm_cancelled, NULL);
     if (rc) {
         api_reply_error(c, 502, "Engine turn failed", response.error);
     } else {
