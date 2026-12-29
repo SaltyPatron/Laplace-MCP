@@ -376,6 +376,7 @@ Hold *lp_chess_holds_claims_req(PGconn *pg, const lp_id *keys, int nkeys, const 
                 .src = off + ordinal - 1,
                 .entity = *col_id(rows, row, 1),
                 .tier = col_i16(rows, row, 3),
+                .form = col_mask256(rows, row, 4), .has_mask = 1,
                 .claim = (uint8_t)claim,
                 .path_len = PQgetlength(rows, row, 2),
             };

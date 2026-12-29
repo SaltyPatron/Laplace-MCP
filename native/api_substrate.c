@@ -303,7 +303,7 @@ void on_search(int c, const char *body) {
     int hold_cap = -1;
     int root_hub[2] = { 0, 0 };
     Hold *h=holds_capped(pg,&trunk.id,1,hold_cap,1,3,root_hub,&nh);
-    PGresult *self=lpm_read_try(pg,LP_SQL_PHYSICALITIES_BY_ID,&sa,err,sizeof err);
+    PGresult *self=lpm_read_try(pg,LP_SQL_PHYSICALITIES,&sa,err,sizeof err);
     args_free(&sa);
     if(!self){
         lp_free(parts);PQclear(entity_row);holds_free(h,nh);api_reply_error(c,503,"physicality",err);return;
@@ -338,8 +338,8 @@ void on_search(int c, const char *body) {
         }
         lp_free(ids);lp_free(stored);
     } else if (PQntuples(self) > 0) {
-        const uint8_t *pw = (const uint8_t *)PQgetvalue(self, 0, 0);
-        int plen = PQgetlength(self, 0, 0);
+        const uint8_t *pw = (const uint8_t *)PQgetvalue(self, 0, 1);
+        int plen = PQgetlength(self, 0, 1);
         size_t m = lp_path_ids(pw, (size_t)plen, NULL, 0);
         ndown = (int)m;
         down = calloc((size_t)(ndown ? ndown : 1), sizeof *down);
@@ -447,22 +447,23 @@ void on_search(int c, const char *body) {
             total_parts,total_parts==np?"true":"false",id_ms, db_ms, nh, nco, noo);
     for (int i = 0; i < PQntuples(self); i++) {
         int nids = 0;
-        int tier = (int)lp_be(PQgetvalue(self, i, 1), 2);
-        int claim = api_mask_claim(PQgetvalue(self, i, 2), PQgetlength(self, i, 2));
+        int tier = col_i16(self, i, 4);
+        lp_mask256 mask = col_mask256(self, i, 2);
+        int claim = lp_mask256_has_bit(&mask, LP_KIND_CLAIM);
         lp_buf_fmt(&out, "%s{\"tier\":%d,\"claim\":%s,\"constituents\":", i ? "," : "", tier, claim ? "true" : "false");
-        emit_ids(&out, (const uint8_t *)PQgetvalue(self, i, 0), PQgetlength(self, i, 0), &nids);
+        emit_ids(&out, (const uint8_t *)PQgetvalue(self, i, 1), PQgetlength(self, i, 1), &nids);
         lp_buf_fmt(&out, ",\"n\":%d,\"mask\":", nids);
-        lp_json_str(&out, PQgetvalue(self, i, 3), strlen(PQgetvalue(self, i, 3)));
+        api_emit_path_mask(&out, &mask);
         lp_buf_cstr(&out, ",\"vertices\":[");
-        size_t nv=lp_path_vertices((const uint8_t *)PQgetvalue(self,i,0),(size_t)PQgetlength(self,i,0),NULL,0);
+        size_t nv=lp_path_vertices((const uint8_t *)PQgetvalue(self,i,1),(size_t)PQgetlength(self,i,1),NULL,0);
         lp_vertex *vertices=malloc((nv?nv:1)*sizeof *vertices);
-        lp_path_vertices((const uint8_t *)PQgetvalue(self,i,0),(size_t)PQgetlength(self,i,0),vertices,nv);
+        lp_path_vertices((const uint8_t *)PQgetvalue(self,i,1),(size_t)PQgetlength(self,i,1),vertices,nv);
         for(size_t k=0;k<nv;k++){
             char member[33];api_hex_id(&vertices[k].id,member);
             lp_buf_fmt(&out,"%s{\"id\":\"%s\",\"ordinal\":%zu,\"position\":%u,\"run\":%u,\"said\":%u,\"outcome\":%u,\"spare\":%u}",k?",":"",member,k,vertices[k].position,vertices[k].run,vertices[k].said,vertices[k].outcome,vertices[k].spare);
         }
         free(vertices);lp_buf_cstr(&out,"],\"facets\":");
-        api_emit_mask_values(&out,PQgetvalue(self,i,2),PQgetlength(self,i,2));lp_buf_byte(&out,'}');
+        api_emit_mask_values(&out, &mask);lp_buf_byte(&out,'}');
     }
     lp_buf_cstr(&out, "],\"claims\":[");
     int shown = 0;
@@ -508,7 +509,11 @@ void on_search(int c, const char *body) {
     lp_buf_cstr(&out,",\"canonical_tier\":");if(np)lp_buf_fmt(&out,"%u",trunk.tier);else lp_buf_cstr(&out,"null");
     lp_buf_cstr(&out,",\"cache_tier\":");if(codepoint>=0)lp_buf_cstr(&out,"0");else if(cached)lp_buf_fmt(&out,"%u",cached->pad);else lp_buf_cstr(&out,"null");
     lp_buf_fmt(&out,",\"storage\":\"%s\",\"entity_facets\":",PQntuples(entity_row)?"database":codepoint>=0?"tier0-cache":cached?"highway-cache":text_input?"computed":"unresolved");
-    if(PQntuples(entity_row))api_emit_mask_values(&out,PQgetvalue(entity_row,0,1),PQgetlength(entity_row,0,1));else lp_buf_cstr(&out,"[]");
+    if (PQntuples(entity_row)) {
+        lp_mask256 mask;
+        lp_mask256_from64((lp_mask)col_i64(entity_row,0,1), &mask);
+        api_emit_mask_values(&out, &mask);
+    } else lp_buf_cstr(&out,"[]");
     lp_buf_fmt(&out,",\"discovery\":{\"schema\":\"laplace-discovery/v1\",\"query_kind\":\"%s\",\"root_present\":%s,\"members_complete\":%s,\"scope\":\"returned-read\",\"matches\":[",
             text_input ? "text" : "id", strcmp(content_storage(&trunk.id,recorded),"unresolved") ? "true" : "false", total_parts==np ? "true" : "false");
     int discovered=0;
@@ -540,7 +545,7 @@ void on_search(int c, const char *body) {
         const lp_id *ids=lp_idmap_keys(names);Reader *rd=reader_new(pg);
         reader_prefetch(rd,ids,count,240);
         if(PQntuples(self)>0){
-            lp_vertex first[2];size_t nv=lp_path_vertices((const uint8_t *)PQgetvalue(self,0,0),(size_t)PQgetlength(self,0,0),first,2);
+            lp_vertex first[2];size_t nv=lp_path_vertices((const uint8_t *)PQgetvalue(self,0,1),(size_t)PQgetlength(self,0,1),first,2);
             if(nv>=2 && first[0].said==LP_SAID_METADATA){
                 char *file=api_cw_file_name(rd,&trunk.id);char *title=*file?strdup(file):reader_text(rd,&first[0].id,160);
                 char metadata[33],content[33];api_hex_id(&first[0].id,metadata);api_hex_id(&first[1].id,content);

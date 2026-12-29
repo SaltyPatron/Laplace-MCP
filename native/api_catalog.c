@@ -234,7 +234,8 @@ void on_library(int c,const char *body){
         char *path=metadata?api_cw_file_name(reader,&id):strdup("");char *title=*path?strdup(path):reader_text(reader,metadata?&first[0].id:&id,160);
         lp_buf_fmt(&out,"%s{\"id\":\"%s\",\"tier\":%llu,\"kind\":\"%s\",\"title\":",i?",":"",hex,(unsigned long long)lp_be(PQgetvalue(rows,i,1),2),metadata?(*path?"file":"source"):"trunk");
         lp_json_str(&out,title,strlen(title));lp_buf_cstr(&out,",\"mask\":");
-        lp_json_str(&out,PQgetvalue(rows,i,3),strlen(PQgetvalue(rows,i,3)));
+        lp_mask256 mask = col_mask256(rows,i,3);
+        api_emit_path_mask(&out,&mask);
         if(metadata){
             char meta[33],content[33];api_hex_id(&first[0].id,meta);api_hex_id(&first[1].id,content);
             lp_buf_fmt(&out,",\"metadata\":\"%s\",\"content\":\"%s\"",meta,content);

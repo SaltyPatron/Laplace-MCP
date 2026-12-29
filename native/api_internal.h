@@ -85,8 +85,8 @@ int api_name_entity(const char *text, lp_ref *trunk, lp_ref *parts, size_t cap, 
 void api_parts_json(const lp_ref *parts, size_t n, lp_buf *out);
 void api_coord_json(const lp_ref *r, lp_buf *out);
 void api_unit_coord_json(const lp_ref *r, lp_buf *out);
-int api_mask_claim(const char *m, int len);
-void api_emit_mask_values(lp_buf *out, const char *wire, int len);
+void api_emit_path_mask(lp_buf *out, const lp_mask256 *mask);
+void api_emit_mask_values(lp_buf *out, const lp_mask256 *mask);
 
 int api_plain_arg(const char *s);
 void api_on_engine(int c, char **av);

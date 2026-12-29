@@ -290,25 +290,26 @@ void api_parts_json(const lp_ref *parts, size_t n, lp_buf *out) {
     }
 }
 
-int api_mask_claim(const char *m, int len) {
-    if (len != 8) return 0;
-    return (lp_be((const uint8_t *)m, 8) & (UINT64_C(1) << LP_KIND_CLAIM)) != 0;
+void api_emit_path_mask(lp_buf *out, const lp_mask256 *mask) {
+    lp_buf_byte(out, '"');
+    for (size_t i = LP_MASK256_WORDS; i; --i)
+        lp_buf_fmt(out, "%016" PRIx64, (uint64_t)mask->w[i-1]);
+    lp_buf_byte(out, '"');
 }
 
-void api_emit_mask_values(lp_buf *out, const char *wire, int len) {
+void api_emit_mask_values(lp_buf *out, const lp_mask256 *mask) {
     const lp_highway *highway = api_view_highway();
     lp_buf_byte(out, '[');
-    if (highway && len == 8) {
-        lp_mask mask = (lp_mask)lp_be((const uint8_t *)wire, 8);
+    if (highway) {
         int shown = 0;
         for (size_t i = 0; i < highway->nbanks; i++) {
             const lp_bank *bank = highway->bank + i;
-            if (!(mask & lp_mask_field(bank))) continue;
+            if (lp_mask256_get(mask, bank) == -1) continue;
             lp_buf_fmt(out, "%s{\"bank\":\"%s\",\"carrier\":\"%s\",\"encoding\":\"%s\",\"values\":[",
                        shown++ ? "," : "", bank->name, bank->carrier, bank->flags ? "flags" : "enum");
             unsigned values = 0;
             for (uint32_t slot = 0; slot < bank->list->count; slot++) {
-                if (!lp_mask_has(mask, bank, slot)) continue;
+                if (!lp_mask256_has(mask, bank, slot)) continue;
                 const lp_tier0_record *record = lp_highway_at(highway, bank->list, slot);
                 if (!record) continue;
                 char id[33];
