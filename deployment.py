@@ -510,7 +510,23 @@ def verify_http(base, token):
         ('degrees', {'input': 'Sherlock Holmes', 'other': 'Sherlock Holmes'}),
         ('pull', {'input': 'Sherlock Holmes'}),
     ):
-        result = request(base, '/v1/' + operation, arguments, token)
+        try:
+            result = request(base, '/v1/' + operation, arguments, token)
+        except urllib.error.HTTPError as error:
+            # Keep the failing operator and its native diagnostic. Never
+            # copy raw request headers, connection strings or HTML into CI.
+            with error:
+                try:
+                    payload = json.load(error)
+                except (ValueError, UnicodeError):
+                    payload = {}
+            detail = str(payload.get('detail', '')) if isinstance(payload, dict) else ''
+            if token:
+                detail = detail.replace(token, '[redacted]')
+            if re.search(r'(?i)(?:password|secret|bearer|token|postgres(?:ql)?://|(?:user|host|dbname)\s*=)', detail):
+                detail = '[connection details withheld]'
+            raise ValueError(f'Engine readback {operation} returned HTTP {error.code}: '
+                             + ' '.join(detail.split())[:512]) from None
         if result.get('exit') != 0 or not isinstance(result.get('log'), str) or not result['log']:
             raise ValueError('Installed Engine operation failed: ' + operation)
         engine[operation] = {'exit': result['exit'], 'output_bytes': len(result['log'].encode())}
