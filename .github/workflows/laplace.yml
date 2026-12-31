@@ -53,9 +53,9 @@ jobs:
           [[ "$ENGINE" =~ ^[a-f0-9]{40}$ && "$NATIVE" =~ ^[a-f0-9]{40}$ ]]
           printf 'engine=%s\nnative=%s\n' "$ENGINE" "$NATIVE" | tee -a "$GITHUB_OUTPUT"
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with: { repository: "${{ github.repository_owner }}/Laplace-Native", ref: "${{ steps.lock.outputs.native }}", path: Laplace-Native, persist-credentials: false }
+        with: { repository: "${{ github.repository_owner }}/Laplace-Native", ref: "${{ steps.lock.outputs.native }}", path: Laplace-Native, token: "${{ secrets.LAPLACE_CHECKOUT }}", persist-credentials: false }
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with: { repository: "${{ github.repository_owner }}/Laplace-Engine", ref: "${{ steps.lock.outputs.engine }}", path: Laplace-Engine, persist-credentials: false }
+        with: { repository: "${{ github.repository_owner }}/Laplace-Engine", ref: "${{ steps.lock.outputs.engine }}", path: Laplace-Engine, token: "${{ secrets.LAPLACE_CHECKOUT }}", persist-credentials: false }
       - name: Provide the pinned Tree-sitter generator toolchain
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
         with:
